@@ -20,7 +20,7 @@ use pyo3::exceptions::{
 };
 use pyo3::prelude::*;
 use pyo3::types::PyAny;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::CString;
 use std::io;
 use std::os::unix::io::RawFd;
@@ -28,12 +28,45 @@ use std::slice;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use io_uring::cqueue::{Entry, Entry32};
 use io_uring::squeue::{Entry as SqueueEntry, Entry128};
 use io_uring::types::Fd;
 use io_uring::{opcode, IoUring};
+
+mod align;
+mod aligned_buf;
+mod device;
+mod error;
+
+use align::round_up;
+use aligned_buf::AlignedBuf;
+use device::Device;
+use error::DeviceError;
+mod posix;
+mod sys;
+
+use posix::{fd_size_bytes, is_character_device, FdGuard};
+use sys::{
+    check_nvme_ioctl_result, os_err, NvmeIdNs, NvmeUringCmd, NVME_ADMIN_IDENTIFY,
+    NVME_IDENTIFY_CNS_NS, NVME_IOCTL_ADMIN_CMD, NVME_IOCTL_ID, NVME_IOCTL_IO_CMD,
+    NVME_IO_MGMT_RECV, NVME_IO_READ, NVME_IO_WRITE, NVME_URING_CMD_IO,
+};
+
+impl From<DeviceError> for PyErr {
+    fn from(err: DeviceError) -> Self {
+        device_error_to_pyerr(err)
+    }
+}
+
+fn device_error_to_pyerr(err: DeviceError) -> PyErr {
+    match err {
+        DeviceError::Io { errno, message } => PyOSError::new_err((errno, message)),
+        DeviceError::Runtime(message) => PyRuntimeError::new_err(message),
+        DeviceError::Value(message) => PyValueError::new_err(message),
+    }
+}
 
 // Wrapper enum to support both standard and big io_uring entries
 // This allows fallback to standard entries on kernels < 5.19
@@ -44,6 +77,13 @@ enum IoUringWrapper {
 }
 
 impl IoUringWrapper {
+    fn submit(&self) -> io::Result<usize> {
+        match self {
+            Self::Standard(ring) => ring.lock().unwrap().submitter().submit(),
+            Self::Big(ring) => ring.lock().unwrap().submitter().submit(),
+        }
+    }
+
     // Get the submission queue length
     fn submission_len(&self) -> usize {
         match self {
@@ -73,112 +113,42 @@ impl IoUringWrapper {
             }
         }
     }
+
+    fn cancel_submitted(&self) -> io::Result<()> {
+        let timeout = Some(io_uring::types::Timespec::new().sec(1));
+        let cancel = io_uring::types::CancelBuilder::any();
+        match self {
+            Self::Standard(ring) => ring
+                .lock()
+                .unwrap()
+                .submitter()
+                .register_sync_cancel(timeout, cancel),
+            Self::Big(ring) => ring
+                .lock()
+                .unwrap()
+                .submitter()
+                .register_sync_cancel(timeout, cancel),
+        }
+    }
+
+    fn reap_without_submitting(&self) -> io::Result<usize> {
+        let flags = io_uring::EnterFlags::GETEVENTS.bits();
+        match self {
+            Self::Standard(ring) => unsafe {
+                ring.lock()
+                    .unwrap()
+                    .submitter()
+                    .enter::<libc::sigset_t>(0, 0, flags, None)
+            },
+            Self::Big(ring) => unsafe {
+                ring.lock()
+                    .unwrap()
+                    .submitter()
+                    .enter::<libc::sigset_t>(0, 0, flags, None)
+            },
+        }
+    }
 }
-
-// NVMe identify namespace data structure
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-struct NvmeIdNs {
-    nsze: u64,
-    ncap: u64,
-    nuse: u64,
-    nsfeat: u8,
-    nlbaf: u8,
-    flbas: u8,
-    mc: u8,
-    dpc: u8,
-    dps: u8,
-    nmic: u8,
-    rescap: u8,
-    fpi: u8,
-    dlfeat: u8,
-    nawun: u16,
-    nawupf: u16,
-    nacwu: u16,
-    nabsn: u16,
-    nabo: u16,
-    nabspf: u16,
-    noiob: u16,
-    nvmcap: [u8; 16],
-    npwg: u16,
-    npwa: u16,
-    npdg: u16,
-    npda: u16,
-    nows: u16,
-    mssrl: u16,
-    mcl: u32,
-    msrc: u8,
-    rsvd81: [u8; 11],
-    anagrpid: u32,
-    rsvd96: [u8; 3],
-    nsattr: u8,
-    nvmsetid: u16,
-    endgid: u16,
-    nguid: [u8; 16],
-    eui64: [u8; 8],
-    lbaf: [NvmeLbaf; 64],
-    vs: [u8; 3712],
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-struct NvmeLbaf {
-    ms: u16,
-    ds: u8,
-    rp: u8,
-}
-
-// NVMe admin opcodes
-const NVME_ADMIN_IDENTIFY: u8 = 0x06;
-
-// NVMe identify CNS values
-const NVME_IDENTIFY_CNS_NS: u32 = 0x00;
-
-// NVMe I/O opcodes
-const NVME_IO_READ: u8 = 0x02;
-const NVME_IO_WRITE: u8 = 0x01;
-const NVME_IO_MGMT_RECV: u8 = 0x12;
-
-// NVMe uring command structure (80 bytes)
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-struct NvmeUringCmd {
-    opcode: u8,
-    flags: u8,
-    rsvd1: u16,
-    nsid: u32,
-    cdw2: u32,
-    cdw3: u32,
-    metadata: u64,
-    addr: u64,
-    metadata_len: u32,
-    data_len: u32,
-    cdw10: u32,
-    cdw11: u32,
-    cdw12: u32,
-    cdw13: u32,
-    cdw14: u32,
-    cdw15: u32,
-    rsvd2: [u32; 4],
-}
-
-// Linux ioctl for NVMe admin command
-// Defined in <linux/nvme_ioctl.h>: NVME_IOCTL_ADMIN_CMD _IOWR ('N', 0x41)
-const NVME_IOCTL_ADMIN_CMD: libc::c_ulong = 0xC048_4E41;
-
-// Defined in <linux/nvme_ioctl.h>: NVME_IOCTL_IO_CMD _IOWR ('N', 0x43)
-const NVME_IOCTL_IO_CMD: libc::c_ulong = 0xC048_4E43;
-
-// NVMe io_uring_cmd opcodes
-const NVME_URING_CMD_IO: u32 = 0xC048_4E80;
-
-// Linux ioctl for NVMe namespace ID
-// Defined in <linux/nvme_ioctl.h>: NVME_IOCTL_ID _IO ('N', 0x40)
-const NVME_IOCTL_ID: libc::c_ulong = 0x4e40;
-
-// Linux ioctl for block device size in bytes.
-// Defined in <linux/fs.h>: BLKGETSIZE64 _IOR(0x12,114,size_t)
-const BLKGETSIZE64: libc::c_ulong = 0x8008_1272; // ioctl op to query block size
 
 // Buffer protocol flags (from CPython C-API).
 const PYBUF_WRITABLE: i32 = 0x0001; // buffer must be writable
@@ -192,6 +162,7 @@ const O_DIRECT: i32 = libc::O_DIRECT;
 #[cfg(not(target_os = "linux"))]
 const O_DIRECT: i32 = 0;
 const RING_SIZE: usize = 256;
+const MAX_FIXED_BUFFER_REGION_SIZE: usize = 1 << 30;
 
 fn parse_use_iouring(io_engine: Option<String>, use_iouring: bool) -> PyResult<bool> {
     match io_engine {
@@ -208,123 +179,108 @@ fn parse_use_iouring(io_engine: Option<String>, use_iouring: bool) -> PyResult<b
 
 ///Per batch tracking for in flight I/O operation
 type BatchTracking = (Arc<AtomicU64>, Arc<Condvar>);
-type IoUringCompletionErrors = Vec<(usize, String)>;
-type IoUringBatchResults = (Vec<bool>, IoUringCompletionErrors);
+type IoUringBatchResults<E> = (Vec<bool>, Vec<(usize, E)>);
 
-/// Round up to nearest multiple of alignment (required for O_DIRECT).
-#[allow(clippy::manual_div_ceil)]
-// Small helper used to align sizes for O_DIRECT I/O.
-fn round_up(x: usize, align: usize) -> usize {
-    (x + align - 1) / align * align
+/// One kernel-registered fixed-buffer region.
+///
+/// Regions are stored in ascending `start` order and use half-open address
+/// ranges: `[start, end)`. `index` remains the index assigned by the original
+/// iovec order passed to io_uring, even when the userspace region list is
+/// sorted for lookup.
+#[derive(Clone, Copy, Debug)]
+struct FixedBufferRegion {
+    start: usize,
+    end: usize,
+    index: u16,
 }
 
-// Fetch errno for the last libc call on this thread.
-fn errno() -> i32 {
-    // SAFETY: libc call.
-    #[cfg(target_os = "linux")]
-    unsafe {
-        *libc::__errno_location()
+/// Resolve a request to one registered fixed-buffer index.
+///
+/// Fixed I/O is safe only when the complete half-open request range fits in a
+/// single region. Requests that are empty, overflow the address space, cross a
+/// region boundary, or are not covered fall back to ordinary io_uring I/O.
+fn resolve_fixed_buffer_idx(regions: &[FixedBufferRegion], ptr: usize, len: usize) -> Option<u16> {
+    if len == 0 {
+        return None;
     }
-    #[cfg(target_os = "macos")]
-    unsafe {
-        *libc::__error()
+
+    let request_end = ptr.checked_add(len)?;
+    let insertion = regions.partition_point(|region| region.start <= ptr);
+    if insertion == 0 {
+        return None;
     }
+
+    let region = &regions[insertion - 1];
+    (request_end <= region.end).then_some(region.index)
 }
 
-// Convert errno to a Python OSError with a message.
-fn os_err(msg: &str) -> PyErr {
-    PyOSError::new_err((errno(), msg.to_string()))
-}
-
-// Convert an NVMe passthrough ioctl return value to a Python result.
-// Negative values are syscall errors reported through errno, while positive
-// values are NVMe command completion status codes returned by the kernel.
-fn check_nvme_ioctl_result(rc: libc::c_int, msg: &str) -> Result<(), PyErr> {
-    if rc < 0 {
-        return Err(os_err(msg));
+/// Validate fixed-buffer inputs and return sorted lookup regions.
+fn build_fixed_buffer_regions(
+    buffer_ptrs: &[usize],
+    buffer_sizes: &[usize],
+) -> PyResult<Vec<FixedBufferRegion>> {
+    if buffer_ptrs.len() != buffer_sizes.len() {
+        return Err(PyValueError::new_err(
+            "buffer_ptrs and buffer_sizes must have same length",
+        ));
     }
-    if rc > 0 {
-        return Err(PyRuntimeError::new_err(format!(
-            "{msg}: NVMe status 0x{rc:x}"
+    if buffer_ptrs.is_empty() {
+        return Err(PyValueError::new_err(
+            "at least one buffer must be provided",
+        ));
+    }
+    if buffer_ptrs.len() > usize::from(u16::MAX) + 1 {
+        return Err(PyValueError::new_err(format!(
+            "too many fixed buffers: {} exceeds the u16 index space",
+            buffer_ptrs.len()
         )));
     }
-    Ok(())
+
+    let mut regions = Vec::with_capacity(buffer_ptrs.len());
+    for (idx, (&ptr, &size)) in buffer_ptrs.iter().zip(buffer_sizes).enumerate() {
+        if ptr == 0 {
+            return Err(PyValueError::new_err(format!(
+                "fixed buffer {idx} has a null pointer"
+            )));
+        }
+        if size == 0 {
+            return Err(PyValueError::new_err(format!(
+                "fixed buffer {idx} has zero size"
+            )));
+        }
+        if size > MAX_FIXED_BUFFER_REGION_SIZE {
+            return Err(PyValueError::new_err(format!(
+                "fixed buffer {idx} size {size} exceeds the 1 GiB limit"
+            )));
+        }
+        let end = ptr.checked_add(size).ok_or_else(|| {
+            PyValueError::new_err(format!("fixed buffer {idx} address range overflows"))
+        })?;
+        let index = u16::try_from(idx)
+            .map_err(|_| PyValueError::new_err("fixed buffer index exceeds u16"))?;
+        regions.push(FixedBufferRegion {
+            start: ptr,
+            end,
+            index,
+        });
+    }
+
+    regions.sort_unstable_by_key(|region| region.start);
+    for pair in regions.windows(2) {
+        if pair[0].end > pair[1].start {
+            return Err(PyValueError::new_err(format!(
+                "fixed buffer regions overlap: [{:#x}, {:#x}) and [{:#x}, {:#x})",
+                pair[0].start, pair[0].end, pair[1].start, pair[1].end
+            )));
+        }
+    }
+    Ok(regions)
 }
 
-// Low-level write loop that retries until all bytes are written.
-// This isolates the raw syscalls from Python-facing logic.
-fn pwrite_from_ptr(
-    fd: RawFd,
-    mut offset: u64,
-    mut ptr: *const u8,
-    mut len: usize,
-) -> Result<(), PyErr> {
-    while len > 0 {
-        // SAFETY: caller guarantees ptr is valid for len bytes.
-        let chunk = unsafe { slice::from_raw_parts(ptr, len) };
-        let n = unsafe {
-            libc::pwrite(
-                fd,
-                chunk.as_ptr() as *const libc::c_void,
-                chunk.len(),
-                offset as libc::off_t,
-            )
-        };
-        if n < 0 {
-            return Err(os_err("pwrite failed"));
-        }
-        let n = n as usize;
-        offset += n as u64;
-        // SAFETY: advance ptr by n bytes.
-        unsafe {
-            ptr = ptr.add(n);
-        }
-        len -= n;
-    }
-    Ok(())
-}
-
-// Low-level read loop that retries until all bytes are read.
-// We treat EOF as an error because the caller expects a full read.
-fn pread_into(fd: RawFd, offset: u64, mut dst: *mut u8, mut size: usize) -> Result<(), PyErr> {
-    let mut off = offset;
-    while size > 0 {
-        // SAFETY: pread writes into dst for size bytes.
-        let n = unsafe { libc::pread(fd, dst as *mut libc::c_void, size, off as libc::off_t) };
-        if n < 0 {
-            return Err(os_err("pread failed"));
-        }
-        if n == 0 {
-            return Err(PyRuntimeError::new_err("unexpected EOF"));
-        }
-        let n = n as usize;
-        // SAFETY: advance dst by n bytes.
-        unsafe {
-            dst = dst.add(n);
-        }
-        off += n as u64;
-        size -= n;
-    }
-    Ok(())
-}
-
-// Determine file/device size in bytes (ioctl for block device, fstat fallback).
-fn fd_size_bytes(fd: RawFd) -> Result<u64, PyErr> {
-    // Try ioctl first (block device / loop device).
-    let mut size: u64 = 0;
-    // SAFETY: ioctl expects pointer to u64 for BLKGETSIZE64.
-    let rc = unsafe { libc::ioctl(fd, BLKGETSIZE64, &mut size as *mut u64) };
-    if rc == 0 {
-        return Ok(size);
-    }
-
-    // Fallback to fstat for regular files.
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    let rc2 = unsafe { libc::fstat(fd, &mut st as *mut libc::stat) };
-    if rc2 != 0 {
-        return Err(os_err("fstat failed"));
-    }
-    Ok(st.st_size as u64)
+fn submission_capacity(ring_size: usize, in_flight: usize, queued_sqes: usize) -> usize {
+    ring_size
+        .saturating_sub(in_flight)
+        .min(ring_size.saturating_sub(queued_sqes))
 }
 
 // NVMe helper functions for io_uring command support
@@ -332,21 +288,6 @@ fn fd_size_bytes(fd: RawFd) -> Result<u64, PyErr> {
 // Calculate NVMe namespace size in bytes from identify namespace data
 fn nvme_ns_size_bytes(id_ns: &NvmeIdNs, lba_size: u32) -> u64 {
     id_ns.nsze * lba_size as u64
-}
-
-/// Check if device path is a character device (e.g., /dev/ng0n1)
-fn is_character_device(path: &str) -> Result<bool, PyErr> {
-    let cpath = CString::new(path).map_err(|_| PyValueError::new_err("path contains NUL"))?;
-
-    // SAFETY: stat call
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::stat(cpath.as_ptr(), &mut st as *mut libc::stat) };
-
-    if rc != 0 {
-        return Err(os_err("stat failed"));
-    }
-
-    Ok((st.st_mode & libc::S_IFMT) == libc::S_IFCHR)
 }
 
 /// Get namespace ID from NVMe device using ioctl.
@@ -637,63 +578,6 @@ struct NvmeCmdData {
     dspec: u16,     // Directive Specific
 }
 
-/// Aligned buffer for O_DIRECT I/O.
-/// Allocated with posix_memalign so the pointer satisfies alignment requirements.
-/// Automatically freed on drop.
-struct AlignedBuf {
-    ptr: *mut u8,
-    #[allow(dead_code)]
-    len: usize,
-    #[allow(dead_code)]
-    align: usize,
-}
-
-unsafe impl Send for AlignedBuf {}
-unsafe impl Sync for AlignedBuf {}
-
-impl AlignedBuf {
-    // Allocate an aligned buffer suitable for O_DIRECT.
-    fn new(len: usize, align: usize) -> Result<Self, PyErr> {
-        let mut p: *mut libc::c_void = std::ptr::null_mut();
-        // SAFETY: posix_memalign writes to p.
-        let rc = unsafe { libc::posix_memalign(&mut p as *mut *mut libc::c_void, align, len) };
-        if rc != 0 {
-            return Err(PyRuntimeError::new_err(format!(
-                "posix_memalign failed rc={rc}"
-            )));
-        }
-        if p.is_null() {
-            return Err(PyRuntimeError::new_err("posix_memalign returned null"));
-        }
-        Ok(Self {
-            ptr: p as *mut u8,
-            len,
-            align,
-        })
-    }
-
-    // Mutable pointer for read/write syscalls.
-    fn as_mut_ptr(&self) -> *mut u8 {
-        self.ptr
-    }
-
-    // Const pointer for write syscalls.
-    fn as_ptr(&self) -> *const u8 {
-        self.ptr as *const u8
-    }
-}
-
-impl Drop for AlignedBuf {
-    fn drop(&mut self) {
-        if !self.ptr.is_null() {
-            unsafe {
-                libc::free(self.ptr as *mut libc::c_void);
-            }
-            self.ptr = std::ptr::null_mut();
-        }
-    }
-}
-
 /// Source description for one prepared io_uring write.
 ///
 /// Fields:
@@ -863,7 +747,7 @@ impl IoCompletion {
 // Convert a batch's completion objects into a success bitmap and sparse errors.
 fn collect_iouring_completion_results(
     completions: Option<Vec<Arc<IoCompletion>>>,
-) -> IoUringBatchResults {
+) -> IoUringBatchResults<PyErr> {
     let Some(completions) = completions else {
         return (Vec::new(), Vec::new());
     };
@@ -875,7 +759,7 @@ fn collect_iouring_completion_results(
             Ok(()) => results.push(true),
             Err(error) => {
                 results.push(false);
-                errors.push((operation_index, error.to_string()));
+                errors.push((operation_index, error));
             }
         }
     }
@@ -1000,23 +884,21 @@ impl UringNotify {
         }
     }
 
-    /// Blocks the worker until either eventfd is readable, then drains
+    /// Blocks until an eventfd is readable or the optional timeout expires, then drains
     /// each fired fd. Drain is required because epoll is level-triggered:
     /// without consuming the counter, the next epoll_wait would return
     /// immediately on the same already-handled signal.
-    fn wait(&self) {
+    fn wait(&self, timeout: Option<Duration>) {
         // A capacity of 2 is enough: only two fds are registered with this
         // epoll instance, so at most two events can come back per call.
         let mut events = [libc::epoll_event { events: 0, u64: 0 }; 2];
 
-        // Timeout = -1 means "block indefinitely". Shutdown wakes us by
-        // writing producer_efd from do_close, so we never need a timeout.
-        let n = unsafe { libc::epoll_wait(self.epoll_fd, events.as_mut_ptr(), 2, -1) };
-
-        // n < 0 is usually EINTR (signal interruption); we just return and
-        // the worker's outer loop will call wait() again. n == 0 should
-        // not happen with timeout=-1 but is handled defensively.
-        if n <= 0 {
+        let timeout_ms = timeout.map_or(-1, |delay| {
+            delay.as_millis().max(1).min(i32::MAX as u128) as i32
+        });
+        let event_count =
+            unsafe { libc::epoll_wait(self.epoll_fd, events.as_mut_ptr(), 2, timeout_ms) };
+        if event_count <= 0 {
             return;
         }
 
@@ -1025,7 +907,7 @@ impl UringNotify {
         // ev.u64 during epoll_ctl registration. We discard the read value
         // (we only care that a signal arrived, not how many).
         let mut buf = [0u8; 8];
-        for ev in &events[..n as usize] {
+        for ev in &events[..event_count as usize] {
             let fd = ev.u64 as RawFd;
             // Discard the result. The wake-up was already delivered by
             // epoll_wait; this read only exists to reset the eventfd
@@ -1084,6 +966,304 @@ struct IoSubmission {
     nvme_cmd_data: Option<NvmeCmdData>, // NVMe command data for io_uring_cmd
 }
 
+fn enqueue_if_running(
+    queue: &Mutex<Vec<IoSubmission>>,
+    shutdown: &AtomicBool,
+    in_flight: &AtomicU64,
+    submission: IoSubmission,
+) -> PyResult<()> {
+    let mut queue = queue.lock().unwrap();
+    if shutdown.load(Ordering::Relaxed) {
+        return Err(PyRuntimeError::new_err("io_uring worker stopped"));
+    }
+    in_flight.fetch_add(1, Ordering::Relaxed);
+    queue.push(submission);
+    Ok(())
+}
+
+fn stop_submissions(queue: &Mutex<Vec<IoSubmission>>, shutdown: &AtomicBool) {
+    let _queue = queue.lock().unwrap();
+    shutdown.store(true, Ordering::Relaxed);
+}
+
+fn fail_submissions(
+    queue: &Mutex<Vec<IoSubmission>>,
+    shutdown: &AtomicBool,
+    worker_error: &Mutex<Option<String>>,
+    error: io::Error,
+) {
+    let _queue = queue.lock().unwrap();
+    *worker_error.lock().unwrap() = Some(format!("io_uring worker submission failed: {error}"));
+    shutdown.store(true, Ordering::Relaxed);
+}
+
+pyo3::create_exception!(
+    lmcache_rust_raw_block_io,
+    NvmeUnrecoveredReadError,
+    PyOSError
+);
+
+fn nvme_completion_error(sub: &IoSubmission, status: i32) -> PyErr {
+    if is_unrecovered_read_error(sub.nvme_cmd_data.is_some(), sub.is_write, status) {
+        NvmeUnrecoveredReadError::new_err((
+            status,
+            format!(
+                "offset={} len={} status=0x{status:04x}",
+                sub.offset, sub.len
+            ),
+        ))
+    } else {
+        PyOSError::new_err((status, "io_uring_cmd NVMe error"))
+    }
+}
+
+/// Return whether a completion result is an NVMe Unrecovered Read Error.
+///
+/// UECC is only observable on passthrough (`io_uring_cmd`) reads: plain
+/// io_uring and POSIX reads surface the kernel's `-ENODATA`/`-EIO` errno
+/// instead of the NVMe status word. `res` is the completion result, which
+/// for `io_uring_cmd` carries the NVMe status field (SCT in bits 10:8 via
+/// the masked compare, SC in bits 7:0). The `0x07ff` mask ignores the CRD,
+/// More and DNR bits, so every retry/durability variant of SCT 2 / SC 0x81
+/// counts. Every other result keeps its current handling.
+fn is_unrecovered_read_error(is_passthrough: bool, is_write: bool, res: i32) -> bool {
+    is_passthrough && !is_write && res > 0 && (res & 0x07ff) == 0x0281
+}
+
+#[cfg(test)]
+mod unrecovered_read_error_tests {
+    use super::*;
+
+    #[test]
+    fn matches_unrecovered_read_error_statuses() {
+        assert!(is_unrecovered_read_error(true, false, 0x0281));
+        // DNR set in bit 14 (0x4000) is ignored by the status mask.
+        assert!(is_unrecovered_read_error(true, false, 0x4281));
+    }
+
+    #[test]
+    fn batch_reports_uecc_on_only_the_failed_entry() {
+        pyo3::prepare_freethreaded_python();
+        let sub = IoSubmission {
+            offset: 8192,
+            len: 4096,
+            nvme_cmd_data: Some(NvmeCmdData {
+                nsid: 1,
+                lba_shift: 12,
+                dtype: 0,
+                dspec: 0,
+            }),
+            ..IoSubmission::default()
+        };
+        let sibling = Arc::new(IoCompletion::new());
+        sibling.set(Ok(()));
+        sub.completion.set(Err(nvme_completion_error(&sub, 0x4281)));
+        let (hits, errors) =
+            collect_iouring_completion_results(Some(vec![sibling, sub.completion]));
+        assert_eq!(hits, vec![true, false]);
+        assert_eq!(errors.len(), 1);
+        let (index, error) = &errors[0];
+        assert_eq!(*index, 1);
+        Python::with_gil(|py| {
+            assert!(error.is_instance_of::<NvmeUnrecoveredReadError>(py));
+            let value = error.value(py);
+            assert_eq!(
+                value.getattr("errno").unwrap().extract::<i32>().unwrap(),
+                0x4281
+            );
+            assert_eq!(
+                value
+                    .getattr("strerror")
+                    .unwrap()
+                    .extract::<String>()
+                    .unwrap(),
+                "offset=8192 len=4096 status=0x4281"
+            );
+        });
+    }
+
+    #[test]
+    fn rejects_other_statuses_and_errnos() {
+        for res in [
+            -libc::EIO,
+            -libc::ENODATA,
+            -libc::EINTR,
+            0x0081,
+            0x0282,
+            0x0287,
+        ] {
+            assert!(!is_unrecovered_read_error(true, false, res), "res={res}");
+        }
+    }
+
+    #[test]
+    fn rejects_regular_reads_and_passthrough_writes() {
+        // A non-passthrough read completing with a byte count must keep its
+        // regular-I/O handling even when the value collides with the mask.
+        assert!(!is_unrecovered_read_error(false, false, 641));
+        assert!(!is_unrecovered_read_error(true, true, 0x0281));
+    }
+}
+
+const SUBMISSION_RETRY_INITIAL_DELAY: Duration = Duration::from_millis(1);
+const SUBMISSION_RETRY_MAX_DELAY: Duration = Duration::from_millis(100);
+const SUBMISSION_STALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Default)]
+struct SubmissionRetry {
+    stalled_since: Option<Instant>,
+    retry_at: Option<Instant>,
+    delay: Duration,
+}
+
+impl SubmissionRetry {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn remaining_delay(&self, now: Instant) -> Option<Duration> {
+        self.retry_at
+            .and_then(|deadline| deadline.checked_duration_since(now))
+            .filter(|delay| !delay.is_zero())
+    }
+
+    fn record_result(&mut self, result: io::Result<usize>, now: Instant) -> io::Result<()> {
+        let error = match result {
+            Ok(submitted) if submitted > 0 => {
+                self.reset();
+                return Ok(());
+            }
+            Ok(_) => io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "io_uring submit accepted no requests",
+            ),
+            Err(error)
+                if matches!(
+                    error.raw_os_error(),
+                    Some(libc::EAGAIN) | Some(libc::EINTR) | Some(libc::EBUSY)
+                ) =>
+            {
+                error
+            }
+            Err(error) => return Err(error),
+        };
+        let stalled_since = *self.stalled_since.get_or_insert(now);
+        if now.duration_since(stalled_since) >= SUBMISSION_STALL_TIMEOUT {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "io_uring submission made no progress for {}s: {error}",
+                    SUBMISSION_STALL_TIMEOUT.as_secs()
+                ),
+            ));
+        }
+        self.delay = if self.delay.is_zero() {
+            SUBMISSION_RETRY_INITIAL_DELAY
+        } else {
+            (self.delay * 2).min(SUBMISSION_RETRY_MAX_DELAY)
+        };
+        self.retry_at = Some(now + self.delay);
+        Ok(())
+    }
+}
+
+fn submit_pending(ring: &IoUringWrapper, pending: &mut VecDeque<u64>) -> io::Result<usize> {
+    if pending.is_empty() {
+        return Ok(0);
+    }
+    record_submission_result(pending, ring.submit())
+}
+
+fn record_submission_result(
+    pending: &mut VecDeque<u64>,
+    result: io::Result<usize>,
+) -> io::Result<usize> {
+    let submitted = result?;
+    pending.drain(..submitted.min(pending.len()));
+    Ok(submitted)
+}
+
+#[cfg(test)]
+mod submission_lifecycle_tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    #[test]
+    fn partial_submission_preserves_the_unaccepted_suffix() {
+        let mut pending = VecDeque::from([10, 11, 12]);
+        record_submission_result(&mut pending, Ok(1)).unwrap();
+        assert_eq!(pending, VecDeque::from([11, 12]));
+        record_submission_result(&mut pending, Ok(0)).unwrap();
+        assert_eq!(pending, VecDeque::from([11, 12]));
+        record_submission_result(&mut pending, Ok(2)).unwrap();
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn submission_errors_preserve_pending_entries() {
+        for error_code in [libc::EAGAIN, libc::EINTR, libc::EBUSY, libc::EIO] {
+            let mut pending = VecDeque::from([10, 11, 12]);
+            let error = record_submission_result(
+                &mut pending,
+                Err(io::Error::from_raw_os_error(error_code)),
+            )
+            .unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(error_code));
+            assert_eq!(pending, VecDeque::from([10, 11, 12]));
+        }
+    }
+
+    #[test]
+    fn fatal_error_after_partial_submission_keeps_only_unaccepted_entries_pending() {
+        let mut pending = VecDeque::from([10, 11, 12]);
+        record_submission_result(&mut pending, Ok(1)).unwrap();
+        assert!(record_submission_result(
+            &mut pending,
+            Err(io::Error::from_raw_os_error(libc::EIO)),
+        )
+        .is_err());
+        assert_eq!(pending, VecDeque::from([11, 12]));
+    }
+
+    #[test]
+    fn stopped_queue_rejects_without_lifecycle_updates() {
+        let queue = Mutex::new(Vec::new());
+        let shutdown = AtomicBool::new(false);
+        let in_flight = AtomicU64::new(0);
+        stop_submissions(&queue, &shutdown);
+        let result = enqueue_if_running(&queue, &shutdown, &in_flight, IoSubmission::default());
+        assert!(result.is_err());
+        assert!(queue.lock().unwrap().is_empty());
+        assert_eq!(in_flight.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn stop_and_enqueue_have_a_single_admission_boundary() {
+        for _ in 0..64 {
+            let queue = Mutex::new(Vec::new());
+            let shutdown = AtomicBool::new(false);
+            let in_flight = AtomicU64::new(0);
+            let barrier = Barrier::new(2);
+            thread::scope(|scope| {
+                let producer = scope.spawn(|| {
+                    barrier.wait();
+                    enqueue_if_running(&queue, &shutdown, &in_flight, IoSubmission::default())
+                        .is_ok()
+                });
+                barrier.wait();
+                stop_submissions(&queue, &shutdown);
+                let accepted = producer.join().unwrap();
+                assert_eq!(queue.lock().unwrap().len(), usize::from(accepted));
+                assert_eq!(in_flight.load(Ordering::Relaxed), u64::from(accepted));
+                assert!(
+                    enqueue_if_running(&queue, &shutdown, &in_flight, IoSubmission::default(),)
+                        .is_err()
+                );
+            });
+        }
+    }
+}
+
 impl Default for IoSubmission {
     fn default() -> Self {
         IoSubmission {
@@ -1110,9 +1290,8 @@ impl Default for IoSubmission {
 /// Higher-level policies (slotting, manifests, etc.) live in Python.
 #[pyclass]
 struct RawBlockDevice {
-    fd: RawFd,           // raw file descriptor
-    size: u64,           // cached device size in bytes
-    closed: AtomicBool,  // avoid double-close
+    device: Device,      // synchronous descriptor + cached size
+    closed: AtomicBool,  // uring drain/re-entry gate; FdGuard owns the fd
     use_odirect: bool,   // enforce alignment + bypass page cache
     alignment: usize,    // required alignment in bytes
     use_iouring: bool,   // Enable io_uring
@@ -1130,9 +1309,9 @@ struct RawBlockDevice {
     worker: Option<thread::JoinHandle<()>>,
     // Shutdown signal for worker thread
     shutdown: Option<Arc<AtomicBool>>,
-    // Map from buffer pointer address to registered fixed buffer index
-    // Used for zero-copy I/O with pre-registered buffers
-    fixed_buffer_map: Arc<Mutex<HashMap<usize, (u16, usize)>>>,
+    worker_error: Arc<Mutex<Option<String>>>,
+    // Sorted, non-overlapping fixed-buffer regions used for containment lookup.
+    fixed_buffer_regions: Arc<Mutex<Vec<FixedBufferRegion>>>,
     // Flag indicating if fixed buffers have been registered
     fixed_buffers_registered: Arc<AtomicBool>,
     // Count of currently in-flight I/O operations (global)
@@ -1159,41 +1338,6 @@ struct RawBlockDevice {
 }
 
 /// RAII guard for a raw file descriptor
-struct FdGuard {
-    fd: RawFd,
-}
-
-impl FdGuard {
-    /// Takes ownership of an open file descriptor.
-    ///
-    /// Args:
-    /// - `fd`: a descriptor returned by a successful `open()`.
-    fn new(fd: RawFd) -> Self {
-        FdGuard { fd }
-    }
-
-    /// Releases ownership of the fd to the caller, disarming the guard so the
-    /// descriptor is not closed on drop.
-    ///
-    /// Returns the raw descriptor, now owned by the caller.
-    fn disarm(self) -> RawFd {
-        let fd = self.fd;
-        std::mem::forget(self);
-        fd
-    }
-}
-
-impl Drop for FdGuard {
-    fn drop(&mut self) {
-        // SAFETY: `fd` was returned by a successful `open()` and ownership has
-        // not been released via `disarm()`, so this is the only close of this
-        // descriptor.
-        unsafe {
-            libc::close(self.fd);
-        }
-    }
-}
-
 impl RawBlockDevice {
     /// Internal constructor performs all low level setup.
     #[allow(clippy::too_many_arguments)]
@@ -1275,6 +1419,7 @@ impl RawBlockDevice {
             fd_size_bytes(fd)?
         };
 
+        let worker_error = Arc::new(Mutex::new(None));
         let (
             ring_opt,
             queue_opt,
@@ -1359,6 +1504,7 @@ impl RawBlockDevice {
             let ring_clone = ring.clone();
             let queue_clone = Arc::clone(&queue);
             let shutdown_clone = Arc::clone(&shutdown);
+            let worker_error_clone = Arc::clone(&worker_error);
             let batch_ready_clone = Arc::clone(&batch_ready);
             let in_flight_count_clone = Arc::clone(&in_flight_count);
             let in_flight_cvar_clone = Arc::clone(&in_flight_cvar);
@@ -1397,9 +1543,8 @@ impl RawBlockDevice {
                 } else if is_uring_cmd {
                     // Non-zero result indicates NVMe command error
                     if cqe_result != 0 {
-                        let code = cqe_result;
                         let _ = sub.bounce.take();
-                        Err(PyOSError::new_err((code, "io_uring_cmd NVMe error")))
+                        Err(nvme_completion_error(sub, cqe_result))
                     } else {
                         // io_uring_cmd successful completion (result == 0)
                         // For reads with bounce buffer, copy data back to original buffer
@@ -1514,9 +1659,9 @@ impl RawBlockDevice {
                         IoUringWrapper::Big(ring) => {
                             let mut ring = ring.lock().unwrap();
                             unsafe {
-                                ring.submission()
-                                    .push(&sqe128)
-                                    .expect("failed to push sqe128");
+                                ring.submission().push(&sqe128).map_err(|_| {
+                                    PyRuntimeError::new_err("submission queue full")
+                                })?;
                             }
                         }
                         IoUringWrapper::Standard(_) => {
@@ -1558,13 +1703,17 @@ impl RawBlockDevice {
                             let mut ring = ring.lock().unwrap();
                             let sqe128: Entry128 = sqe.into();
                             unsafe {
-                                ring.submission().push(&sqe128).expect("failed to push sqe");
+                                ring.submission().push(&sqe128).map_err(|_| {
+                                    PyRuntimeError::new_err("submission queue full")
+                                })?;
                             }
                         }
                         IoUringWrapper::Standard(ring) => {
                             let mut ring = ring.lock().unwrap();
                             unsafe {
-                                ring.submission().push(&sqe).expect("failed to push sqe");
+                                ring.submission().push(&sqe).map_err(|_| {
+                                    PyRuntimeError::new_err("submission queue full")
+                                })?;
                             }
                         }
                     }
@@ -1593,7 +1742,9 @@ impl RawBlockDevice {
                 .name("rust-rawblock-uring".into())
                 .spawn(move || {
                     let mut in_flight: HashMap<u64, IoSubmission> = HashMap::new();
+                    let mut pending = VecDeque::with_capacity(ring_size);
                     let mut next_user_data: u64 = 1;
+                    let mut submission_retry = SubmissionRetry::default();
 
                     while !shutdown_clone.load(Ordering::Relaxed) {
                         // This drains all completed I/O operations from the completion queue (CQ).
@@ -1612,11 +1763,12 @@ impl RawBlockDevice {
                                 for cqe in completions {
                                     let user_data = cqe.user_data();
                                     if let Some(mut sub) = in_flight.remove(&user_data) {
+                                        submission_retry.reset();
                                         let batch_id = sub.batch_id;
                                         let cqe_result = cqe.result();
 
                                         // Handle short I/O with resubmission (only for regular I/O, not io_uring_cmd)
-                                        if cqe_result >= 0
+                                        if cqe_result > 0
                                             && (cqe_result as usize) < sub.len
                                             && sub.nvme_cmd_data.is_none()
                                         {
@@ -1656,18 +1808,29 @@ impl RawBlockDevice {
                                             // Don't decrement in_flight_count since we're resubmitting
                                             in_flight.insert(user_data, sub.clone());
                                             // Push a new SQE for the remaining data
-                                            let _ =
-                                                build_and_submit_sqe(&ring_clone, &sub, user_data);
-                                            let _ = match &ring_clone {
-                                                IoUringWrapper::Standard(ring) => {
-                                                    let ring = ring.lock().unwrap();
-                                                    ring.submitter().submit()
+                                            if ring_clone.submission_len() < ring_size {
+                                                match build_and_submit_sqe(
+                                                    &ring_clone,
+                                                    &sub,
+                                                    user_data,
+                                                ) {
+                                                    Ok(()) => pending.push_back(user_data),
+                                                    Err(error) => {
+                                                        in_flight.remove(&user_data);
+                                                        sub.completion.set(Err(error));
+                                                        decrement_in_flight(
+                                                            &in_flight_count_clone,
+                                                            &in_flight_cvar_clone,
+                                                            &batch_in_flight_clone,
+                                                            batch_id,
+                                                        );
+                                                    }
                                                 }
-                                                IoUringWrapper::Big(ring) => {
-                                                    let ring = ring.lock().unwrap();
-                                                    ring.submitter().submit()
-                                                }
-                                            };
+                                            } else {
+                                                in_flight.remove(&user_data);
+                                                let mut queue = queue_clone.lock().unwrap();
+                                                queue.push(sub);
+                                            }
                                             continue;
                                         }
 
@@ -1693,11 +1856,12 @@ impl RawBlockDevice {
                                 for cqe in completions {
                                     let user_data = cqe.user_data();
                                     if let Some(mut sub) = in_flight.remove(&user_data) {
+                                        submission_retry.reset();
                                         let batch_id = sub.batch_id;
                                         let cqe_result = cqe.result();
 
                                         // Handle short I/O with resubmission (only for regular I/O, not io_uring_cmd)
-                                        if cqe_result >= 0
+                                        if cqe_result > 0
                                             && (cqe_result as usize) < sub.len
                                             && sub.nvme_cmd_data.is_none()
                                         {
@@ -1737,18 +1901,29 @@ impl RawBlockDevice {
                                             // Don't decrement in_flight_count since we're resubmitting
                                             in_flight.insert(user_data, sub.clone());
                                             // Push a new SQE for the remaining data
-                                            let _ =
-                                                build_and_submit_sqe(&ring_clone, &sub, user_data);
-                                            let _ = match &ring_clone {
-                                                IoUringWrapper::Standard(ring) => {
-                                                    let ring = ring.lock().unwrap();
-                                                    ring.submitter().submit()
+                                            if ring_clone.submission_len() < ring_size {
+                                                match build_and_submit_sqe(
+                                                    &ring_clone,
+                                                    &sub,
+                                                    user_data,
+                                                ) {
+                                                    Ok(()) => pending.push_back(user_data),
+                                                    Err(error) => {
+                                                        in_flight.remove(&user_data);
+                                                        sub.completion.set(Err(error));
+                                                        decrement_in_flight(
+                                                            &in_flight_count_clone,
+                                                            &in_flight_cvar_clone,
+                                                            &batch_in_flight_clone,
+                                                            batch_id,
+                                                        );
+                                                    }
                                                 }
-                                                IoUringWrapper::Big(ring) => {
-                                                    let ring = ring.lock().unwrap();
-                                                    ring.submitter().submit()
-                                                }
-                                            };
+                                            } else {
+                                                in_flight.remove(&user_data);
+                                                let mut queue = queue_clone.lock().unwrap();
+                                                queue.push(sub);
+                                            }
                                             continue;
                                         }
 
@@ -1770,15 +1945,25 @@ impl RawBlockDevice {
                             ring_clone.submission_sync();
                         }
 
+                        if let Some(delay) = submission_retry.remaining_delay(Instant::now()) {
+                            let _ = ring_clone.reap_without_submitting();
+                            batch_ready_clone.wait(Some(delay));
+                            continue;
+                        }
+
                         // Block on epoll only if there's truly nothing pending. The empty +
                         // shutdown checks short-circuit so we don't sleep when a producer or
                         // do_close() already left work for us. Race-free against a late
                         // signal_producer(): eventfd is a counter, so a wake-up between the
                         // check and wait() is buffered, not lost.
+                        if pending.is_empty() && !in_flight.is_empty() {
+                            let _ = ring_clone.submit();
+                        }
                         if !shutdown_clone.load(Ordering::Relaxed)
+                            && pending.is_empty()
                             && queue_clone.lock().unwrap().is_empty()
                         {
-                            batch_ready_clone.wait();
+                            batch_ready_clone.wait(None);
                         }
 
                         let mut q = queue_clone.lock().unwrap();
@@ -1800,7 +1985,14 @@ impl RawBlockDevice {
                             let batch: Vec<IoSubmission> = std::mem::take(&mut *q);
                             let batch_len = batch.len();
 
-                            let available = ring_size - ring_clone.submission_len();
+                            // Submitted SQEs disappear from the SQ before completing.
+                            // Keep their CQ capacity reserved until they are reaped.
+                            ring_clone.submission_sync();
+                            let available = submission_capacity(
+                                ring_size,
+                                in_flight.len(),
+                                ring_clone.submission_len(),
+                            );
                             let to_submit_count = std::cmp::min(available, batch_len);
 
                             if to_submit_count < batch_len {
@@ -1812,22 +2004,16 @@ impl RawBlockDevice {
 
                             drop(q);
 
-                            // Track only successfully built submissions so submit results
-                            // remain aligned even when one build fails in the middle.
-                            let mut user_data_list: Vec<u64> = Vec::with_capacity(to_submit_count);
-                            let mut built_submissions: Vec<IoSubmission> =
-                                Vec::with_capacity(to_submit_count);
                             for sub in batch.iter().take(to_submit_count) {
                                 let user_data = next_user_data;
                                 next_user_data = next_user_data.wrapping_add(1);
                                 match build_and_submit_sqe(&ring_clone, sub, user_data) {
                                     Ok(()) => {
-                                        user_data_list.push(user_data);
-                                        built_submissions.push(sub.clone());
+                                        pending.push_back(user_data);
                                         in_flight.insert(user_data, sub.clone());
                                     }
-                                    Err(e) => {
-                                        sub.completion.set(Err(e));
+                                    Err(error) => {
+                                        sub.completion.set(Err(error));
                                         decrement_in_flight(
                                             &in_flight_count_clone,
                                             &in_flight_cvar_clone,
@@ -1837,79 +2023,20 @@ impl RawBlockDevice {
                                     }
                                 }
                             }
-
-                            let built_count = built_submissions.len();
-                            let submit_result = match &ring_clone {
-                                IoUringWrapper::Standard(ring) => {
-                                    let ring = ring.lock().unwrap();
-                                    ring.submitter().submit()
-                                }
-                                IoUringWrapper::Big(ring) => {
-                                    let ring = ring.lock().unwrap();
-                                    ring.submitter().submit()
-                                }
-                            };
-                            // Handle EAGAIN (ring full) and EINTR (interrupted syscall)
-                            match submit_result {
-                                Ok(submitted) => {
-                                    // Any remaining requests in batch that weren't submitted
-                                    // will be retried in the next iteration of the loop
-                                    if submitted < built_count {
-                                        // Remove in_flight entries for unsubmitted requests
-                                        for user_data in user_data_list[submitted..].iter() {
-                                            in_flight.remove(user_data);
-                                        }
-                                        // Put unsubmitted requests back in the queue for retry
-                                        let unsubmitted: Vec<_> =
-                                            built_submissions[submitted..].to_vec();
-                                        if !unsubmitted.is_empty() {
-                                            let mut q = queue_clone.lock().unwrap();
-                                            // Insert unsubmitted requests back at the front preserving order
-                                            q.splice(0..0, unsubmitted);
-                                        }
-                                    }
-                                }
-                                Err(e) => {
-                                    // Handle submission errors
-                                    let error_code = e.raw_os_error();
-                                    match error_code {
-                                        Some(libc::EAGAIN) | Some(libc::EINTR) => {
-                                            // Ring is full, or the operation was interrupted due
-                                            // to signal. We need to wait for completions and then retry
-                                            // Remove in_flight entries for all submissions in this batch
-                                            for user_data in user_data_list.iter() {
-                                                in_flight.remove(user_data);
-                                            }
-                                            // Put unsubmitted requests back in queue for next iteration
-                                            if built_count > 0 {
-                                                let unsubmitted = built_submissions.clone();
-                                                let mut q = queue_clone.lock().unwrap();
-                                                // Insert unsubmitted requests back at the front preserving order
-                                                q.splice(0..0, unsubmitted);
-                                            }
-                                        }
-                                        _ => {
-                                            // Error: fail all pending submissions in this batch.
-                                            // Remove in_flight entries since these won't generate completions
-                                            for user_data in user_data_list.iter() {
-                                                in_flight.remove(user_data);
-                                            }
-                                            for sub in built_submissions.iter_mut() {
-                                                let batch_id = sub.batch_id;
-                                                sub.completion.set(Err(PyRuntimeError::new_err(
-                                                    format!("io_uring submit error: {:?}", e),
-                                                )));
-                                                let _ = sub.bounce.take();
-                                                decrement_in_flight(
-                                                    &in_flight_count_clone,
-                                                    &in_flight_cvar_clone,
-                                                    &batch_in_flight_clone,
-                                                    batch_id,
-                                                );
-                                            }
-                                        }
-                                    }
-                                }
+                        } else {
+                            drop(q);
+                        }
+                        if !pending.is_empty() {
+                            let result = submit_pending(&ring_clone, &mut pending);
+                            if let Err(error) =
+                                submission_retry.record_result(result, Instant::now())
+                            {
+                                fail_submissions(
+                                    &queue_clone,
+                                    &shutdown_clone,
+                                    &worker_error_clone,
+                                    error,
+                                );
                             }
                         }
                     }
@@ -1935,12 +2062,26 @@ impl RawBlockDevice {
                         }
                     }
 
-                    // Process any remaining in-flight requests
-                    // Wait for kernel to complete the requests or force-cancel them
-                    // Note: This 1000 milliseconds is a rough estimate
-                    let graceful_shutdown = Duration::from_millis(1000);
-                    thread::sleep(graceful_shutdown);
-                    {
+                    for user_data in pending.drain(..) {
+                        if let Some(mut sub) = in_flight.remove(&user_data) {
+                            let batch_id = sub.batch_id;
+                            let _ = sub.bounce.take();
+                            sub.completion.set(Err(PyRuntimeError::new_err(
+                                "io_uring worker stopped before submission",
+                            )));
+                            decrement_in_flight(
+                                &in_flight_count_clone,
+                                &in_flight_cvar_clone,
+                                &batch_in_flight_clone,
+                                batch_id,
+                            );
+                        }
+                    }
+                    if !in_flight.is_empty() {
+                        let _ = ring_clone.cancel_submitted();
+                    }
+                    while !in_flight.is_empty() {
+                        let _ = ring_clone.reap_without_submitting();
                         // Process completions for standard ring
                         if let IoUringWrapper::Standard(ring) = &ring_clone {
                             let completions: Vec<_> = {
@@ -1983,23 +2124,9 @@ impl RawBlockDevice {
                                 }
                             }
                         }
-                        ring_clone.submission_sync();
-                    }
-
-                    // Any remaining in_flight requests, force wake with error
-                    // (these were submitted to kernel but won't get completions)
-                    for (_user_data, mut sub) in in_flight.drain() {
-                        let batch_id = sub.batch_id;
-                        let _ = sub.bounce.take();
-                        sub.completion.set(Err(PyRuntimeError::new_err(
-                            "io_uring worker shutting down - request cancelled",
-                        )));
-                        decrement_in_flight(
-                            &in_flight_count_clone,
-                            &in_flight_cvar_clone,
-                            &batch_in_flight_clone,
-                            batch_id,
-                        );
+                        if !in_flight.is_empty() {
+                            thread::sleep(Duration::from_millis(1));
+                        }
                     }
 
                     // Final notification in case any thread is waiting on in_flight_count
@@ -2032,8 +2159,7 @@ impl RawBlockDevice {
         let fd = fd_guard.disarm();
 
         Ok(Self {
-            fd,
-            size,
+            device: Device::new(fd, size),
             closed: AtomicBool::new(false),
             use_odirect,
             alignment,
@@ -2046,7 +2172,8 @@ impl RawBlockDevice {
             queue: queue_opt,
             worker: worker_opt,
             shutdown: shutdown_opt,
-            fixed_buffer_map: Arc::new(Mutex::new(HashMap::new())),
+            worker_error,
+            fixed_buffer_regions: Arc::new(Mutex::new(Vec::new())),
             fixed_buffers_registered: Arc::new(AtomicBool::new(false)),
             in_flight_count: in_flight_count_opt.unwrap_or_else(|| Arc::new(AtomicU64::new(0))),
             in_flight_cvar: in_flight_cvar_opt.unwrap_or_else(|| Arc::new(Condvar::new())),
@@ -2120,7 +2247,17 @@ impl RawBlockDevice {
 
     // Expose cached size to Python.
     fn size_bytes(&self) -> PyResult<u64> {
-        Ok(self.size)
+        Ok(self.device.size())
+    }
+
+    /// Return the terminal io_uring submission error, or None if none occurred.
+    ///
+    /// Recoverable errors are retried with 1-100 ms backoff, waking on completions.
+    /// After 30 seconds without submission or completion progress, the worker
+    /// stops accepting requests. The error is available before accepted I/O
+    /// finishes draining. Normal shutdown and POSIX mode do not set an error.
+    fn worker_error(&self) -> Option<String> {
+        self.worker_error.lock().unwrap().clone()
     }
 
     /// Get NVMe namespace ID (only available when use_uring_cmd=true)
@@ -2154,7 +2291,23 @@ impl RawBlockDevice {
         let nsid = self
             .nvme_nsid
             .ok_or_else(|| PyRuntimeError::new_err("NVMe namespace ID not available"))?;
-        fetch_fdp_status(self.fd, nsid)
+        fetch_fdp_status(self.device.fd(), nsid)
+    }
+
+    /// Return a consistent snapshot of fixed-buffer registration.
+    ///
+    /// Returns `(registered, registered_bytes)` for buffers accepted by the
+    /// kernel. Before successful registration and after close, this is
+    /// `(false, 0)`. Failed registration attempts do not contribute bytes.
+    fn fixed_buffer_status(&self) -> (bool, usize) {
+        let regions = self.fixed_buffer_regions.lock().unwrap();
+        let registered = self.fixed_buffers_registered.load(Ordering::Acquire);
+        let registered_bytes = if registered {
+            regions.iter().map(|region| region.end - region.start).sum()
+        } else {
+            0
+        };
+        (registered, registered_bytes)
     }
 
     /// Register fixed buffers for zero-copy io_uring operations.
@@ -2169,6 +2322,7 @@ impl RawBlockDevice {
     ///
     /// Registration must happen BEFORE any I/O using these buffers.
     /// The buffers must remain valid (not freed) until unregistered.
+    /// Registration is one-shot for the lifetime of the device.
     #[pyo3(signature = (buffer_ptrs, buffer_sizes))]
     fn register_fixed_buffers(
         &self,
@@ -2178,57 +2332,53 @@ impl RawBlockDevice {
         if !self.use_iouring {
             return Err(PyRuntimeError::new_err("io_uring not enabled"));
         }
-        if buffer_ptrs.len() != buffer_sizes.len() {
-            return Err(PyValueError::new_err(
-                "buffer_ptrs and buffer_sizes must have same length",
-            ));
+        let regions = build_fixed_buffer_regions(&buffer_ptrs, &buffer_sizes)?;
+        let iovecs = buffer_ptrs
+            .iter()
+            .zip(&buffer_sizes)
+            .map(|(&ptr, &size)| libc::iovec {
+                iov_base: ptr as *mut libc::c_void,
+                iov_len: size,
+            })
+            .collect::<Vec<_>>();
+
+        // Serialize registration and userspace publication. The region table is
+        // published only after the kernel has accepted the matching iovec table.
+        let mut published_regions = self.fixed_buffer_regions.lock().unwrap();
+        if self.closed.load(Ordering::Acquire) {
+            return Err(PyRuntimeError::new_err("device is closed"));
         }
-        if buffer_ptrs.is_empty() {
-            return Err(PyValueError::new_err(
-                "at least one buffer must be provided",
+        if self.fixed_buffers_registered.load(Ordering::Acquire) {
+            return Err(PyRuntimeError::new_err(
+                "fixed buffers are already registered",
             ));
         }
 
-        {
-            let mut map = self.fixed_buffer_map.lock().unwrap();
-            map.clear();
-            for (idx, (ptr, size)) in buffer_ptrs.iter().zip(buffer_sizes.iter()).enumerate() {
-                map.insert(*ptr, (idx as u16, *size));
-            }
-        }
-
-        if let Some(ring) = &self.ring {
-            let mut iovecs: Vec<libc::iovec> = Vec::new();
-            for (ptr, size) in buffer_ptrs.iter().zip(buffer_sizes.iter()) {
-                iovecs.push(libc::iovec {
-                    iov_base: *ptr as *mut libc::c_void,
-                    iov_len: *size,
-                });
-            }
-            unsafe {
-                let result = match ring {
-                    IoUringWrapper::Standard(ring) => {
-                        let ring = ring.lock().unwrap();
-                        ring.submitter().register_buffers(&iovecs)
-                    }
-                    IoUringWrapper::Big(ring) => {
-                        let ring = ring.lock().unwrap();
-                        ring.submitter().register_buffers(&iovecs)
-                    }
-                };
-                match result {
-                    Ok(_) => {
-                        self.fixed_buffers_registered.store(true, Ordering::Relaxed);
-                    }
-                    Err(e) => {
-                        return Err(PyRuntimeError::new_err(format!(
-                            "register_buffers failed: {}",
-                            e
-                        )))
-                    }
+        let ring = self
+            .ring
+            .as_ref()
+            .ok_or_else(|| PyRuntimeError::new_err("io_uring ring is unavailable"))?;
+        let result = unsafe {
+            match ring {
+                IoUringWrapper::Standard(ring) => {
+                    let ring = ring.lock().unwrap();
+                    ring.submitter().register_buffers(&iovecs)
+                }
+                IoUringWrapper::Big(ring) => {
+                    let ring = ring.lock().unwrap();
+                    ring.submitter().register_buffers(&iovecs)
                 }
             }
+        };
+        if let Err(e) = result {
+            return Err(PyRuntimeError::new_err(format!(
+                "register_buffers failed: {}",
+                e
+            )));
         }
+
+        *published_regions = regions;
+        self.fixed_buffers_registered.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -2267,6 +2417,13 @@ impl RawBlockDevice {
         }
         if self.closed.load(Ordering::Relaxed) {
             return Err(PyRuntimeError::new_err("device is closed"));
+        }
+        if self
+            .shutdown
+            .as_ref()
+            .is_some_and(|shutdown| shutdown.load(Ordering::Relaxed))
+        {
+            return Err(PyRuntimeError::new_err("io_uring worker stopped"));
         }
 
         let n = offsets.len();
@@ -2390,17 +2547,17 @@ impl RawBlockDevice {
             release_pybuffer(view);
         }
 
-        let fd = self.fd;
+        let fd = self.device.fd();
         let use_odirect = self.use_odirect;
         let alignment = self.alignment;
         let use_uring_cmd = self.use_uring_cmd;
-        let fixed_buffers_registered = self.fixed_buffers_registered.load(Ordering::Relaxed);
-        // Clone the fixed buffer map before releasing GIL to avoid lock contention
-        let fixed_buffer_map: HashMap<usize, (u16, usize)> = if fixed_buffers_registered {
-            let map = self.fixed_buffer_map.lock().unwrap();
-            map.clone()
+        let fixed_buffers_registered = self.fixed_buffers_registered.load(Ordering::Acquire);
+        // Clone the fixed-buffer regions before releasing the GIL to avoid lock contention.
+        let fixed_buffer_regions = if fixed_buffers_registered {
+            let regions = self.fixed_buffer_regions.lock().unwrap();
+            regions.clone()
         } else {
-            HashMap::new()
+            Vec::new()
         };
 
         let nvme_cmd_data_base = if use_uring_cmd {
@@ -2437,7 +2594,7 @@ impl RawBlockDevice {
                 let comp = Arc::new(IoCompletion::new());
 
                 // Fixed buffers are pre-registered with io_uring, enabling true zero-copy I/O
-                let fixed_idx = fixed_buffer_map.get(&ptrs[i]).map(|(idx, _)| *idx);
+                let fixed_idx = resolve_fixed_buffer_idx(&fixed_buffer_regions, ptrs[i], total_len);
 
                 let prepared = prepare_iouring_write_buffer(
                     ptrs[i],
@@ -2484,11 +2641,7 @@ impl RawBlockDevice {
                 submissions.push((sub, comp));
             }
 
-            // Queue all submissions atomically. At this point no further errors can
-            // occur during queuing.
             for (sub, comp) in submissions {
-                in_flight_count.fetch_add(1, Ordering::Relaxed);
-
                 // Increment per-batch in-flight count
                 {
                     let batch_map = batch_in_flight.lock().unwrap();
@@ -2497,8 +2650,20 @@ impl RawBlockDevice {
                     }
                 }
                 {
-                    let mut q = queue.lock().unwrap();
-                    q.push(sub);
+                    if let Err(error) = enqueue_if_running(
+                        &queue,
+                        self.shutdown.as_ref().expect("shutdown must exist"),
+                        &in_flight_count,
+                        sub,
+                    ) {
+                        comp.set(Err(error));
+                        let batch_map = batch_in_flight.lock().unwrap();
+                        if let Some((batch_count, batch_cvar)) = batch_map.get(&batch_id) {
+                            if batch_count.fetch_sub(1, Ordering::Relaxed) == 1 {
+                                batch_cvar.notify_all();
+                            }
+                        }
+                    }
                 }
                 batch_ready.signal_producer();
 
@@ -2547,7 +2712,25 @@ impl RawBlockDevice {
     /// batch ID is returned, I/O completion failures are reported in both
     /// returned collections.
     #[pyo3(signature = (batch_id))]
-    fn wait_iouring(&self, py: Python<'_>, batch_id: u64) -> PyResult<IoUringBatchResults> {
+    fn wait_iouring(&self, py: Python<'_>, batch_id: u64) -> PyResult<IoUringBatchResults<String>> {
+        let (results, errors) = self.wait_iouring_exceptions(py, batch_id)?;
+        Ok((
+            results,
+            errors
+                .into_iter()
+                .map(|(i, err)| (i, err.to_string()))
+                .collect(),
+        ))
+    }
+
+    /// Consume a batch like wait_iouring, returning the original Python exception
+    /// objects in the sparse (operation_index, exception) list.
+    #[pyo3(signature = (batch_id))]
+    fn wait_iouring_exceptions(
+        &self,
+        py: Python<'_>,
+        batch_id: u64,
+    ) -> PyResult<IoUringBatchResults<PyErr>> {
         if !self.use_iouring {
             return Ok((Vec::new(), Vec::new()));
         }
@@ -2627,6 +2810,13 @@ impl RawBlockDevice {
         if self.closed.load(Ordering::Relaxed) {
             return Err(PyRuntimeError::new_err("device is closed"));
         }
+        if self
+            .shutdown
+            .as_ref()
+            .is_some_and(|shutdown| shutdown.load(Ordering::Relaxed))
+        {
+            return Err(PyRuntimeError::new_err("io_uring worker stopped"));
+        }
 
         let view = get_pybuffer(py, data, true)?;
         if view.readonly != 0 {
@@ -2676,11 +2866,11 @@ impl RawBlockDevice {
         };
 
         // Fixed buffers are pre-registered with io_uring, enabling true zero-copy I/O
-        let use_fixed = self.fixed_buffers_registered.load(Ordering::Relaxed);
+        let use_fixed = self.fixed_buffers_registered.load(Ordering::Acquire);
         let fixed_idx = if use_fixed && ptr_aligned {
-            let map = self.fixed_buffer_map.lock().unwrap();
+            let regions = self.fixed_buffer_regions.lock().unwrap();
             let ptr_addr = ptr as usize;
-            map.get(&ptr_addr).map(|(idx, _)| *idx)
+            resolve_fixed_buffer_idx(&regions, ptr_addr, total_len)
         } else {
             None
         };
@@ -2691,10 +2881,9 @@ impl RawBlockDevice {
         let use_bounce = !ptr_aligned || cap < total_len;
 
         let res = if !use_bounce {
-            self.in_flight_count.fetch_add(1, Ordering::Relaxed);
             let comp = Arc::new(IoCompletion::new());
             let sub = IoSubmission {
-                fd: self.fd,
+                fd: self.device.fd(),
                 offset,
                 len: total_len,
                 ptr_addr: ptr as usize,
@@ -2707,10 +2896,14 @@ impl RawBlockDevice {
                 batch_id: 0,
                 nvme_cmd_data: self._build_nvme_cmd_data(0, 0)?,
             };
-            {
-                let q = self.queue.as_ref().expect("queue must exist");
-                let mut q = q.lock().unwrap();
-                q.push(sub);
+            if let Err(error) = enqueue_if_running(
+                self.queue.as_ref().expect("queue must exist"),
+                self.shutdown.as_ref().expect("shutdown must exist"),
+                &self.in_flight_count,
+                sub,
+            ) {
+                release_pybuffer(view);
+                return Err(error);
             }
             if let Some(batch_ready) = &self.batch_ready {
                 batch_ready.signal_producer();
@@ -2720,10 +2913,9 @@ impl RawBlockDevice {
             let bounce = AlignedBuf::new(total_len, align)?;
             let bounce_arc = std::sync::Arc::new(bounce);
             let bounce_ptr = bounce_arc.as_mut_ptr();
-            self.in_flight_count.fetch_add(1, Ordering::Relaxed);
             let comp = Arc::new(IoCompletion::new());
             let sub = IoSubmission {
-                fd: self.fd,
+                fd: self.device.fd(),
                 offset,
                 len: total_len,
                 ptr_addr: bounce_ptr as usize,
@@ -2736,10 +2928,14 @@ impl RawBlockDevice {
                 batch_id: 0,
                 nvme_cmd_data: self._build_nvme_cmd_data(0, 0)?,
             };
-            {
-                let q = self.queue.as_ref().expect("queue must exist");
-                let mut q = q.lock().unwrap();
-                q.push(sub);
+            if let Err(error) = enqueue_if_running(
+                self.queue.as_ref().expect("queue must exist"),
+                self.shutdown.as_ref().expect("shutdown must exist"),
+                &self.in_flight_count,
+                sub,
+            ) {
+                release_pybuffer(view);
+                return Err(error);
             }
             if let Some(batch_ready) = &self.batch_ready {
                 batch_ready.signal_producer();
@@ -2772,6 +2968,13 @@ impl RawBlockDevice {
         }
         if self.closed.load(Ordering::Relaxed) {
             return Err(PyRuntimeError::new_err("device is closed"));
+        }
+        if self
+            .shutdown
+            .as_ref()
+            .is_some_and(|shutdown| shutdown.load(Ordering::Relaxed))
+        {
+            return Err(PyRuntimeError::new_err("io_uring worker stopped"));
         }
 
         let view = get_pybuffer(py, data, false)?;
@@ -2816,11 +3019,11 @@ impl RawBlockDevice {
         };
 
         // Fixed buffers are pre-registered with io_uring, enabling true zero-copy I/O
-        let use_fixed = self.fixed_buffers_registered.load(Ordering::Relaxed);
+        let use_fixed = self.fixed_buffers_registered.load(Ordering::Acquire);
         let fixed_idx = if use_fixed && ptr_aligned {
-            let map = self.fixed_buffer_map.lock().unwrap();
+            let regions = self.fixed_buffer_regions.lock().unwrap();
             let ptr_addr = ptr as usize;
-            map.get(&ptr_addr).map(|(idx, _)| *idx)
+            resolve_fixed_buffer_idx(&regions, ptr_addr, total_len)
         } else {
             None
         };
@@ -2837,10 +3040,9 @@ impl RawBlockDevice {
         )?;
 
         let res = if prepared.bounce.is_none() {
-            self.in_flight_count.fetch_add(1, Ordering::Relaxed);
             let comp = Arc::new(IoCompletion::new());
             let sub = IoSubmission {
-                fd: self.fd,
+                fd: self.device.fd(),
                 offset,
                 len: total_len,
                 ptr_addr: prepared.ptr_addr,
@@ -2856,10 +3058,14 @@ impl RawBlockDevice {
                     placement_id_u16.unwrap_or(0),
                 )?,
             };
-            {
-                let q = self.queue.as_ref().expect("queue must exist");
-                let mut q = q.lock().unwrap();
-                q.push(sub);
+            if let Err(error) = enqueue_if_running(
+                self.queue.as_ref().expect("queue must exist"),
+                self.shutdown.as_ref().expect("shutdown must exist"),
+                &self.in_flight_count,
+                sub,
+            ) {
+                release_pybuffer(view);
+                return Err(error);
             }
             if let Some(batch_ready) = &self.batch_ready {
                 batch_ready.signal_producer();
@@ -2867,10 +3073,9 @@ impl RawBlockDevice {
             py.allow_threads(move || comp.wait())
         } else {
             let bounce = prepared.bounce;
-            self.in_flight_count.fetch_add(1, Ordering::Relaxed);
             let comp = Arc::new(IoCompletion::new());
             let sub = IoSubmission {
-                fd: self.fd,
+                fd: self.device.fd(),
                 offset,
                 len: total_len,
                 ptr_addr: prepared.ptr_addr,
@@ -2886,10 +3091,14 @@ impl RawBlockDevice {
                     placement_id_u16.unwrap_or(0),
                 )?,
             };
-            {
-                let q = self.queue.as_ref().expect("queue must exist");
-                let mut q = q.lock().unwrap();
-                q.push(sub);
+            if let Err(error) = enqueue_if_running(
+                self.queue.as_ref().expect("queue must exist"),
+                self.shutdown.as_ref().expect("shutdown must exist"),
+                &self.in_flight_count,
+                sub,
+            ) {
+                release_pybuffer(view);
+                return Err(error);
             }
             if let Some(batch_ready) = &self.batch_ready {
                 batch_ready.signal_producer();
@@ -2923,6 +3132,13 @@ impl RawBlockDevice {
         }
         if self.closed.load(Ordering::Relaxed) {
             return Err(PyRuntimeError::new_err("device is closed"));
+        }
+        if self
+            .shutdown
+            .as_ref()
+            .is_some_and(|shutdown| shutdown.load(Ordering::Relaxed))
+        {
+            return Err(PyRuntimeError::new_err("io_uring worker stopped"));
         }
 
         let n = offsets.len();
@@ -2988,17 +3204,17 @@ impl RawBlockDevice {
             release_pybuffer(view);
         }
 
-        let fd = self.fd;
+        let fd = self.device.fd();
         let use_odirect = self.use_odirect;
         let use_uring_cmd = self.use_uring_cmd;
         let alignment = self.alignment;
-        let fixed_buffers_registered = self.fixed_buffers_registered.load(Ordering::Relaxed);
-        // Clone the fixed buffer map before releasing GIL to avoid lock contention
-        let fixed_buffer_map: HashMap<usize, (u16, usize)> = if fixed_buffers_registered {
-            let map = self.fixed_buffer_map.lock().unwrap();
-            map.clone()
+        let fixed_buffers_registered = self.fixed_buffers_registered.load(Ordering::Acquire);
+        // Clone the fixed-buffer regions before releasing the GIL to avoid lock contention.
+        let fixed_buffer_regions = if fixed_buffers_registered {
+            let regions = self.fixed_buffer_regions.lock().unwrap();
+            regions.clone()
         } else {
-            HashMap::new()
+            Vec::new()
         };
         // Get NVMe data for io_uring_cmd
         let nvme_cmd_data = self._build_nvme_cmd_data(0, 0)?;
@@ -3069,7 +3285,8 @@ impl RawBlockDevice {
                     } else {
                         // Fixed buffers are pre-registered with io_uring,
                         // enabling true zero-copy I/O.
-                        let fixed_idx = fixed_buffer_map.get(&ptrs[i]).map(|(idx, _)| *idx);
+                        let fixed_idx =
+                            resolve_fixed_buffer_idx(&fixed_buffer_regions, ptrs[i], total_len);
                         (ptrs[i], fixed_idx, None, None, None)
                     };
 
@@ -3091,11 +3308,7 @@ impl RawBlockDevice {
                 submissions.push((sub, comp));
             }
 
-            // Queue all submissions atomically. At this point no further errors can
-            // occur during queuing.
             for (sub, comp) in submissions {
-                in_flight_count.fetch_add(1, Ordering::Relaxed);
-
                 // Increment per-batch in-flight count
                 {
                     let batch_map = batch_in_flight.lock().unwrap();
@@ -3105,8 +3318,20 @@ impl RawBlockDevice {
                 }
 
                 {
-                    let mut q = queue.lock().unwrap();
-                    q.push(sub);
+                    if let Err(error) = enqueue_if_running(
+                        &queue,
+                        self.shutdown.as_ref().expect("shutdown must exist"),
+                        &in_flight_count,
+                        sub,
+                    ) {
+                        comp.set(Err(error));
+                        let batch_map = batch_in_flight.lock().unwrap();
+                        if let Some((batch_count, batch_cvar)) = batch_map.get(&batch_id) {
+                            if batch_count.fetch_sub(1, Ordering::Relaxed) == 1 {
+                                batch_cvar.notify_all();
+                            }
+                        }
+                    }
                 }
                 batch_ready.signal_producer();
 
@@ -3155,7 +3380,6 @@ impl RawBlockDevice {
         if self.closed.load(Ordering::Relaxed) {
             return Err(PyRuntimeError::new_err("device is closed"));
         }
-        let fd = self.fd;
 
         let view = get_pybuffer(py, data, false)?;
         let ptr = view.buf as *const u8;
@@ -3180,7 +3404,8 @@ impl RawBlockDevice {
         }
 
         let align = self.alignment;
-        if self.use_odirect {
+        let use_odirect = self.use_odirect;
+        if use_odirect {
             #[allow(clippy::manual_is_multiple_of)]
             if (offset as usize) % align != 0 {
                 release_pybuffer(view);
@@ -3197,18 +3422,19 @@ impl RawBlockDevice {
         // to `allow_threads` must own plain data and cannot borrow `view`.
         // We still keep `view` alive until I/O finishes, then release it below.
         let ptr_usize = ptr as usize;
+        let device = &self.device;
         let res = py.allow_threads(move || {
             let src = ptr_usize as *const u8;
             let src_aligned = (src as usize).is_multiple_of(align);
-            if total_len == payload_len && !self.use_odirect {
+            if total_len == payload_len && !use_odirect {
                 // direct write without padding
-                return pwrite_from_ptr(fd, offset, src, payload_len);
+                return unsafe { device.write(offset, src, payload_len) };
             }
 
-            if self.use_odirect && src_aligned {
+            if use_odirect && src_aligned {
                 if total_len == payload_len {
                     // Fully aligned fast path: no copies.
-                    return pwrite_from_ptr(fd, offset, src, total_len);
+                    return unsafe { device.write(offset, src, total_len) };
                 }
 
                 // Hybrid path for O_DIRECT with padding:
@@ -3220,14 +3446,14 @@ impl RawBlockDevice {
                 // This keeps copy cost proportional to tail size, not payload size.
                 let aligned_prefix = payload_len / align * align;
                 if aligned_prefix > 0 {
-                    pwrite_from_ptr(fd, offset, src, aligned_prefix)?;
+                    unsafe { device.write(offset, src, aligned_prefix) }?;
                 }
                 let tail_payload = payload_len - aligned_prefix;
                 let tail_total = total_len - aligned_prefix;
                 if tail_total > 0 {
                     let tail_offset = offset
                         .checked_add(aligned_prefix as u64)
-                        .ok_or_else(|| PyValueError::new_err("offset overflow"))?;
+                        .ok_or_else(|| DeviceError::value("offset overflow"))?;
                     let bounce = AlignedBuf::new(tail_total, align)?;
                     unsafe {
                         if tail_payload > 0 {
@@ -3245,7 +3471,7 @@ impl RawBlockDevice {
                             );
                         }
                     }
-                    pwrite_from_ptr(fd, tail_offset, bounce.as_ptr(), tail_total)?;
+                    unsafe { device.write(tail_offset, bounce.as_ptr(), tail_total) }?;
                 }
                 return Ok(());
             }
@@ -3268,12 +3494,12 @@ impl RawBlockDevice {
                     );
                 }
             }
-            pwrite_from_ptr(fd, offset, bounce.as_ptr(), total_len)
+            unsafe { device.write(offset, bounce.as_ptr(), total_len) }
         });
         // Always release the CPython buffer view once the blocking I/O closure
         // completes. This decrements exporter-side view count correctly.
         release_pybuffer(view);
-        res?;
+        res.map_err(device_error_to_pyerr)?;
         Ok(())
     }
 
@@ -3292,7 +3518,6 @@ impl RawBlockDevice {
         if self.closed.load(Ordering::Relaxed) {
             return Err(PyRuntimeError::new_err("device is closed"));
         }
-        let fd = self.fd;
         let view = get_pybuffer(py, out, true)?;
         if view.readonly != 0 {
             release_pybuffer(view);
@@ -3321,7 +3546,8 @@ impl RawBlockDevice {
         }
 
         let align = self.alignment;
-        if self.use_odirect {
+        let use_odirect = self.use_odirect;
+        if use_odirect {
             #[allow(clippy::manual_is_multiple_of)]
             if (offset as usize) % align != 0 {
                 release_pybuffer(view);
@@ -3337,17 +3563,18 @@ impl RawBlockDevice {
         // Same pattern as write path: move raw address into closure-safe value
         // while retaining `view` lifetime until closure completion.
         let dst_usize = ptr as usize;
+        let device = &self.device;
         let res = py.allow_threads(move || {
             let dst = dst_usize as *mut u8;
             let dst_aligned = (dst as usize).is_multiple_of(align);
-            if total_len == payload_len && !self.use_odirect {
-                return pread_into(fd, offset, dst, payload_len);
+            if total_len == payload_len && !use_odirect {
+                return unsafe { device.read(offset, dst, payload_len) };
             }
 
-            if self.use_odirect && dst_aligned {
+            if use_odirect && dst_aligned {
                 if cap >= total_len {
                     // Fully aligned fast path: no copies.
-                    return pread_into(fd, offset, dst, total_len);
+                    return unsafe { device.read(offset, dst, total_len) };
                 }
 
                 // Hybrid path for O_DIRECT with smaller destination capacity:
@@ -3359,16 +3586,16 @@ impl RawBlockDevice {
                 // honoring O_DIRECT aligned read requirements.
                 let aligned_prefix = payload_len / align * align;
                 if aligned_prefix > 0 {
-                    pread_into(fd, offset, dst, aligned_prefix)?;
+                    unsafe { device.read(offset, dst, aligned_prefix) }?;
                 }
                 let tail_payload = payload_len - aligned_prefix;
                 let tail_total = total_len - aligned_prefix;
                 if tail_total > 0 {
                     let tail_offset = offset
                         .checked_add(aligned_prefix as u64)
-                        .ok_or_else(|| PyValueError::new_err("offset overflow"))?;
+                        .ok_or_else(|| DeviceError::value("offset overflow"))?;
                     let bounce = AlignedBuf::new(tail_total, align)?;
-                    pread_into(fd, tail_offset, bounce.as_mut_ptr(), tail_total)?;
+                    unsafe { device.read(tail_offset, bounce.as_mut_ptr(), tail_total) }?;
                     unsafe {
                         if tail_payload > 0 {
                             libc::memcpy(
@@ -3386,7 +3613,7 @@ impl RawBlockDevice {
             // read aligned size into temporary aligned memory, then copy the
             // requested payload portion to Python output buffer.
             let bounce = AlignedBuf::new(round_up(total_len, align), align)?;
-            pread_into(fd, offset, bounce.as_mut_ptr(), total_len)?;
+            unsafe { device.read(offset, bounce.as_mut_ptr(), total_len) }?;
             unsafe {
                 libc::memcpy(
                     dst as *mut libc::c_void,
@@ -3397,15 +3624,38 @@ impl RawBlockDevice {
             Ok(())
         });
         release_pybuffer(view);
-        res?;
+        res.map_err(device_error_to_pyerr)?;
         Ok(())
     }
 
+    /// Close the device after draining accepted I/O, without holding the GIL.
+    ///
+    /// Repeated calls are harmless. This may wait indefinitely if an accepted
+    /// request cannot complete or be cancelled. Raises `OSError` if closing
+    /// the underlying file descriptor fails.
+    fn close(&mut self, py: Python<'_>) -> PyResult<()> {
+        if !self.closed.load(Ordering::Relaxed) {
+            py.allow_threads(|| self.do_close())?;
+        }
+        Ok(())
+    }
+}
+
+impl RawBlockDevice {
     /// Internal function to perform the cleanup operation.
+    ///
+    /// Accepted io_uring requests retain their buffers until terminal completion.
+    /// Shutdown may wait indefinitely if they cannot complete or be cancelled.
     fn do_close(&mut self) -> Result<(), PyErr> {
+        // Serialize close with fixed-buffer registration. Holding this guard
+        // until `closed` is published prevents a concurrent registration from
+        // succeeding after the ring has already been torn down.
+        let fixed_regions_state = Arc::clone(&self.fixed_buffer_regions);
+        let mut published_regions = fixed_regions_state.lock().unwrap();
+
         if self.use_iouring {
-            if let Some(shutdown) = &self.shutdown {
-                shutdown.store(true, Ordering::Relaxed);
+            if let (Some(queue), Some(shutdown)) = (&self.queue, &self.shutdown) {
+                stop_submissions(queue, shutdown);
             }
             if let Some(batch_ready) = &self.batch_ready {
                 batch_ready.signal_producer();
@@ -3421,7 +3671,7 @@ impl RawBlockDevice {
                 guard = g;
             }
 
-            if self.fixed_buffers_registered.load(Ordering::Relaxed) {
+            if self.fixed_buffers_registered.load(Ordering::Acquire) {
                 if let Some(ring) = &self.ring {
                     let _ = match ring {
                         IoUringWrapper::Standard(ring) => {
@@ -3435,8 +3685,8 @@ impl RawBlockDevice {
                     };
                 }
                 self.fixed_buffers_registered
-                    .store(false, Ordering::Relaxed);
-                self.fixed_buffer_map.lock().unwrap().clear();
+                    .store(false, Ordering::Release);
+                published_regions.clear();
             }
         }
 
@@ -3444,18 +3694,8 @@ impl RawBlockDevice {
             let _ = handle.join();
         }
 
-        let rc = unsafe { libc::close(self.fd) };
-        if rc != 0 {
-            return Err(os_err("close failed"));
-        }
+        self.device.close().map_err(device_error_to_pyerr)?;
         self.closed.store(true, Ordering::Relaxed);
-        Ok(())
-    }
-
-    fn close(&mut self) -> PyResult<()> {
-        if !self.closed.load(Ordering::Relaxed) {
-            self.do_close()?;
-        }
         Ok(())
     }
 }
@@ -3463,13 +3703,19 @@ impl RawBlockDevice {
 impl Drop for RawBlockDevice {
     fn drop(&mut self) {
         if !self.closed.load(Ordering::Relaxed) {
-            let _ = self.do_close();
+            Python::with_gil(|py| {
+                let _ = py.allow_threads(|| self.do_close());
+            });
         }
     }
 }
 
 #[pymodule]
-fn lmcache_rust_raw_block_io(_py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
+fn lmcache_rust_raw_block_io(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add(
+        "NvmeUnrecoveredReadError",
+        py.get_type::<NvmeUnrecoveredReadError>(),
+    )?;
     m.add_class::<RawBlockDevice>()?;
     Ok(())
 }

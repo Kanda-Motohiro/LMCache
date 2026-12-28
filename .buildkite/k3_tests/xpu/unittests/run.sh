@@ -15,20 +15,15 @@ fail() {
   exit 1
 }
 
-[ -f /opt/intel/oneapi/setvars.sh ] || fail "/opt/intel/oneapi/setvars.sh not found"
+[ -f /opt/intel/oneapi/setvars.sh ] || fail "Intel oneAPI setup script not found"
 # shellcheck disable=SC1091
 log "enable Intel XPU runtime environment"
 set +u
 source /opt/intel/oneapi/setvars.sh >/dev/null 2>&1 || true
 set -u
 
-log "checking torch.xpu and xpu h/w availability"
-python - <<'PY'
-import torch
-
-assert hasattr(torch, "xpu") and torch.xpu.is_available(), "Intel XPU not available in pod"
-print("torch.xpu.is_available() = True")
-PY
+log "checking the XPU allocated to this pod"
+python "${SCRIPT_DIR}/record_device_identity.py"
 
 cd "${REPO_ROOT}"
 
@@ -38,11 +33,12 @@ uv pip install -r requirements/common.txt -r requirements/test.txt
 # Includes the mandatory PR-base rebase before installing LMCache.
 export BUILD_WITH_SYCL=1
 source "${REPO_ROOT}/.buildkite/k3_harness/setup-lmcache-only-env.sh"
+python -c "from importlib.metadata import version; print('vLLM version:', version('vllm'))"
 python - <<'PY'
 import lmcache
 import lmcache.xpu_ops
 
-print("LMCache XPU extension installed from source")
+print("LMCache XPU extension installed")
 PY
 
 discover_xpu_tests() {
@@ -61,10 +57,10 @@ root = Path(".")
 #      are not ready yet.
 #   4. As tests become ready, shrink blocklist until XPU jobs run the full set.
 allowlist = {
-  "tests/benchmarks/test_*.py",
   "tests/test_*.py",
   "tests/cli/**/test_*.py",
-  "tests/disagg/test_*.py",
+  "tests/integration/**/test_*.py",
+  "tests/lmcache_native/test_*.py",
   "tests/v1/**/test_*.py",
 }
 selected: set[str] = set()
@@ -87,7 +83,14 @@ fi
 log "discovered ${#XPU_TEST_FILES[@]} XPU-related test files"
 printf '  %s\n' "${XPU_TEST_FILES[@]}"
 
-PYTEST_ARGS=(-q --maxfail=1 -m "not cuda and not musa and not sglang")
+if [ "${CI_WEEKLY_FULL:-0}" = "1" ]; then
+  PYTEST_ARGS=(-rfEs --junitxml=junit-xpu-unit.xml -m "not cuda and not musa")
+else
+  PYTEST_ARGS=(-q --maxfail=1 -m "not cuda and not musa")
+fi
+if [ -n "${XPU_WHEEL_ARTIFACT_ID:-}" ]; then
+  PYTEST_ARGS+=(--import-mode=importlib)
+fi
 if [ -n "${TEST_SELECTOR:-}" ]; then
   PYTEST_ARGS+=(-k "${TEST_SELECTOR}")
 fi
@@ -95,4 +98,3 @@ fi
 log "running XPU-related tests"
 pytest "${PYTEST_ARGS[@]}" "${XPU_TEST_FILES[@]}"
 log "xpu smoke test finished successfully"
-
