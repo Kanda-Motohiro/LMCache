@@ -1,0 +1,535 @@
+# dynamic_store から nixlPosixBackendReqH::postXfer() までの呼び出し列
+
+概略:
+
+NixlStoreDynamicL2Adapter._store_key()
+  -> FileDynamicNixlStorageAgent.dynamic_store()
+  -> _register_single_file()
+  -> NixlAgent.register_memory()
+  -> NixlAgent.prep_xfer_dlist()
+  -> DynamicNixlStorageAgent._transfer()
+  -> NixlAgent.make_prepped_xfer()
+  -> NixlAgent.transfer()
+  -> pybind11: nixl_bindings.cpp::postXferReq
+  -> nixlAgent::postXferReq()
+  -> nixlBackendEngine::postXfer() [仮想ディスパッチ]
+  -> nixlPosixEngine::postXfer()
+  -> nixlPosixBackendReqH::postXfer()
+
+
+1. LMCache の入口
+
+NixlStoreDynamicL2Adapter._store_key() が dynamic_store() を呼びます。
+
+ファイル:
+  /home/kanda/LMCache/lmcache/v1/distributed/l2_adapters/nixl_store_dynamic_l2_adapter.py
+  関数:
+  450 行付近の _store_key()
+
+呼び出し:
+
+await self.nixl_agent.dynamic_store(mem_indices, key)
+
+実装は以下です。
+
+ファイル:
+  /home/kanda/LMCache/lmcache/v1/distributed/l2_adapters/nixl_store_agents/file_dynamic_nixl_store_agent.py
+  関数:
+  71 行付近の dynamic_store()
+
+呼び出しの本体:
+
+fd = os.open(tmp_path, self._open_flags(create=True))
+reg_descs, xfer_handler = self._register_single_file(
+    fd, file_size, page_size
+)
+await self._transfer("WRITE", mem_indices, xfer_handler)
+
+
+2. ファイルとメモリの登録
+
+FileDynamicNixlStorageAgent._register_single_file() が、以下を順に呼びます。
+
+_register_single_file()
+  -> nixl_agent.register_memory()
+  -> nixl_agent.get_xfer_descs()
+  -> nixl_agent.prep_xfer_dlist()
+
+ファイル:
+  /home/kanda/LMCache/lmcache/v1/distributed/l2_adapters/nixl_store_agents/file_dynamic_nixl_store_agent.py
+  関数:
+  188 行付近の _register_single_file()
+
+Python API は次を経由します。
+
+NixlAgent.register_memory()
+  -> nixlBind.nixlAgent.registerMem()
+
+NixlAgent.prep_xfer_dlist()
+  -> nixlBind.nixlAgent.prepXferDlist()
+
+実装:
+  /home/kanda/nixl/src/api/python/_api.py
+  685 行付近の register_memory()
+  764 行付近の prep_xfer_dlist()
+
+C++ 側では nixlAgent::registerMem() がバックエンドを選び、ファイル登録時に
+nixlPosixEngine::registerMem() を呼びます。
+
+nixlAgent::registerMem()
+  -> nixlBackendEngine::registerMem() [virtual]
+  -> nixlPosixEngine::registerMem()
+  -> nixlPosixFileMD / nixlFilePathMD の生成
+
+実装:
+  /home/kanda/nixl/src/core/nixl_agent.cpp
+  470 行付近の nixlAgent::registerMem()
+
+  /home/kanda/nixl/src/plugins/posix/posix_backend.cpp
+  267 行付近の nixlPosixEngine::registerMem()
+
+この LMCache の経路では devId=fd を使用するため、ファイルは fd モードで登録されます。
+
+
+3. 転送リクエストの作成
+
+DynamicNixlStorageAgent._transfer() が呼ばれます。
+
+ファイル:
+  /home/kanda/LMCache/lmcache/v1/distributed/l2_adapters/nixl_store_agents/dynamic_nixl_store_agent.py
+  関数:
+  144 行付近の _transfer()
+
+呼び出し:
+
+handle = self.nixl_agent.make_prepped_xfer(
+    direction,
+    self.mem_xfer_handler,
+    mem_indices,
+    storage_xfer_handler,
+    storage_indices,
+)
+await self._post_non_blocking(handle)
+
+Python API の make_prepped_xfer() から、次の経路になります。
+
+NixlAgent.make_prepped_xfer()
+  -> pybind11: nixl_bindings.cpp::makeXferReq
+  -> nixlAgent::makeXferReq()
+  -> findBackend()
+  -> nixlBackendEngine::prepXfer()
+  -> nixlPosixEngine::prepXfer()
+  -> nixlPosixBackendReqH の生成
+  -> nixlPosixBackendReqH::prepXfer() [現在は NIXL_SUCCESS を返す]
+
+実装:
+  /home/kanda/nixl/src/api/python/_api.py
+  838 行付近の make_prepped_xfer()
+
+  /home/kanda/nixl/src/bindings/python/nixl_bindings.cpp
+  makeXferReq に対応する pybind11 binding
+
+  /home/kanda/nixl/src/core/nixl_agent.cpp
+  775 行付近の nixlAgent::makeXferReq()
+
+  /home/kanda/nixl/src/plugins/posix/posix_backend.cpp
+  340 行付近の nixlPosixEngine::prepXfer()
+
+
+4. 転送の POST
+
+NixlAgent.transfer() が nixlAgent.postXferReq() を呼びます。
+
+ファイル:
+  /home/kanda/nixl/src/api/python/_api.py
+  948 行付近の transfer()
+
+呼び出し列:
+
+DynamicNixlStorageAgent._post_non_blocking()
+  -> NixlAgent.transfer(handle)
+  -> pybind11: nixl_bindings.cpp::postXferReq
+  -> nixlAgent::postXferReq()
+  -> req_hndl->engine->postXfer()
+  -> nixlPosixEngine::postXfer()
+  -> nixlPosixBackendReqH::postXfer()
+
+C++ 側で最後に重要なのは nixlAgent::postXferReq() の以下です。
+
+ファイル:
+  /home/kanda/nixl/src/core/nixl_agent.cpp
+  1043 行付近の nixlAgent::postXferReq()
+
+req_hndl->setStatus(
+    req_hndl->engine->postXfer(
+        req_hndl->backendOp,
+        req_hndl->initiatorDescs,
+        req_hndl->targetDescs,
+        req_hndl->remoteAgent,
+        req_hndl->backendHandle,
+        &opt_args));
+
+ここから仮想ディスパッチで nixlPosixEngine::postXfer() に入り、
+
+posix_handle.postXfer();
+
+によって nixlPosixBackendReqH::postXfer() が実行されます。
+
+nixlPosixEngine::postXfer() の実装:
+  /home/kanda/nixl/src/plugins/posix/posix_backend.cpp
+  373 行付近
+
+nixlPosixBackendReqH::postXfer() の実装:
+  /home/kanda/nixl/src/plugins/posix/posix_backend.cpp
+  217 行付近
+
+
+5. 最終的な I/O 投稿
+
+nixlPosixBackendReqH::postXfer() は、ローカルとリモートの
+ディスクリプタペアを並べて処理します。
+
+nixlPosixBackendReqH::postXfer()
+  -> remote descriptor から fd を取得
+  -> io_queue_->enqueue(
+         fd,
+         local buffer address,
+         length,
+         file offset,
+         operation == NIXL_READ,
+         completion callback,
+         this)
+  -> io_queue_->post()
+  -> NIXL_IN_PROG または NIXL_SUCCESS / エラー
+
+具体的には nixlPosixBackendReqH::postXfer() 内で、
+
+int fd =
+    static_cast<nixlPosixFileMD *>(remote_it->metadataP)->file_fd.fd();
+
+io_queue_->enqueue(...);
+
+...
+
+return queueResult(io_queue_->post());
+
+を行います。
+
+
+6. 完了確認
+
+LMCache の _post_non_blocking() は、転送完了まで以下を繰り返します。
+
+ファイル:
+  /home/kanda/LMCache/lmcache/v1/distributed/l2_adapters/nixl_store_agents/dynamic_nixl_store_agent.py
+  関数:
+  156 行付近の _post_non_blocking()
+
+呼び出し列:
+
+NixlAgent.check_xfer_state()
+  -> pybind11: nixl_bindings.cpp::getXferStatus
+  -> nixlAgent::getXferStatus()
+  -> req_hndl->engine->checkXfer()
+  -> nixlPosixEngine::checkXfer()
+  -> nixlPosixBackendReqH::checkXfer()
+  -> io_queue_->poll()
+
+実装:
+  /home/kanda/nixl/src/core/nixl_agent.cpp
+  1192 行付近の nixlAgent::getXferStatus()
+
+  /home/kanda/nixl/src/plugins/posix/posix_backend.cpp
+  200 行付近の nixlPosixBackendReqH::checkXfer()
+
+完了すると DynamicNixlStorageAgent._transfer() がハンドルを解放し、
+LMCache 側で一時ファイルを os.rename() により確定します。
+
+
+まとめ
+
+コアとなる最終呼び出しは以下です。
+
+nixlPosixEngine::postXfer()
+  -> nixlPosixBackendReqH::postXfer()
+  -> nixlPosixIOQueue::enqueue()
+  -> nixlPosixIOQueue::post()
+
+# nixl backends
+
+nixl_store_l2_adapter.py
+ファイルは、 init_storage_handlers_file で、　os.open で作る。 evict は、ファイルはそのままで、 slot を自分で操作するだけ。
+
+nixl_store_agents/nixl_store_dynamic_l2_adapter.py
+dynamic_store で、os.open で作る。 書き込みのたびに、なければ、 prefix hash をパス名とするファイルを作る。
+dynamic_delete で os.unlink. eviction で、delete から呼ばれる。
+store から、nixl に行く経路は、前項で説明したとおり。
+
+nixl_native_l2_adapter.py は以下の通り
+
+nixl_native store call graph
+============================
+
+Scope
+-----
+LMCache native NIXL L2 adapter to the FILE_SEG store implementation.
+This document covers store/set only.
+
+
+Top-level call graph
+--------------------
+
+NixlNativeL2AdapterConfig
+  -> _create_nixl_native_l2_adapter()
+  -> LMCacheNixlClient(...)
+  -> NativeConnectorL2Adapter(native_client)
+
+NativeConnectorL2Adapter.submit_store_task()
+  -> encode_storage_key()                     [Python key strings]
+  -> _obj_to_memoryview()                     [zero-copy memoryviews]
+  -> native_client.submit_batch_set()
+  -> pybind bind_submit_batch_set()
+  -> pybind_utils extracts pointers and lengths
+  -> ConnectorBase::submit_batch_set()
+  -> prepare_batch_operation()
+  -> create_tile_request()                    [batch split by worker tiles]
+  -> enqueue_request()                        [worker queue or lane queue]
+  -> worker_loop_for_queue()
+  -> switch: req.op == BATCH_TILE_SET
+  -> NixlConnector::do_batch_set()
+  -> validate_buffers()
+  -> NixlFileStorage::store()
+  -> execute_transfer(NIXL_WRITE)
+  -> RegisteredMemory::RegisteredMemory()
+  -> nixlAgent::registerMem()
+  -> nixlPosixEngine::registerMem()           [POSIX FILE_SEG backend]
+  -> nixl::FileFd::FileFd()
+  -> ::open()                                 [creates and opens temp file]
+  -> PreparedDlist::PreparedDlist(local)
+  -> nixlAgent::prepXferDlist()
+  -> PreparedDlist::PreparedDlist(storage)
+  -> nixlAgent::prepXferDlist()
+  -> TransferRequest::TransferRequest()
+  -> nixlAgent::makeXferReq()
+  -> TransferRequest::execute()
+  -> nixlAgent::postXferReq()
+  -> nixlBackendEngine::postXfer() [virtual]
+  -> nixlPosixEngine::postXfer()
+  -> nixlPosixBackendReqH::postXfer()
+  -> io_queue_->enqueue()
+  -> io_queue_->post()
+  -> Linux async I/O backend
+
+Completion polling:
+
+TransferRequest::execute()
+  -> while status == NIXL_IN_PROG
+  -> nixlAgent::getXferStatus()
+  -> nixlBackendEngine::checkXfer()
+  -> nixlPosixBackendReqH::checkXfer()
+  -> io_queue_->poll()
+  -> io_uring or Linux AIO queue completion
+  -> std::this_thread::yield()
+
+
+Key and file path creation
+--------------------------
+
+The Python ObjectKey is converted to a storage key string.
+
+Example key form:
+
+  <model>@<kv_rank_hex>@<object_group_id_hex>@<chunk_hash_hex>
+
+Optional fields can include cache_salt and x1 identity token.
+
+The C++ key_to_filename() produces:
+
+  <safe_model>@0x<kv_rank>@<object_group>@<chunk_hash>[...].data
+
+Rules:
+
+  - '/' in model_name becomes '-SEP-'.
+  - Long names whose encoded filename is longer than NAME_MAX are replaced
+    by "l-" plus a SHA-256 hex digest and ".data".
+  - shard_dirs=false:
+
+      <base_path>/<filename>.data
+
+  - shard_dirs=true:
+
+      <base_path>/<chunk_hash[0:2]>/<chunk_hash[2:4]>/<filename>.data
+
+The base path is backend_params["file_path"].
+The constructor stores it as an absolute, lexically-normalized path.
+
+For each store buffer, storage.cpp computes:
+
+  final_path =
+      base_path / key_to_filename(storage_key, shard_directories)
+
+  temporary_path =
+      final_path + ".tmp." + next_temporary_id
+
+next_temporary_id is a process-wide monotonic numeric suffix.
+
+Therefore a final path example is:
+
+  /var/cache/lmcache/ab/cd/model@0x1@0@0123456789abcdef.data
+
+and its temporary path while writing is:
+
+  /var/cache/lmcache/ab/cd/model@0x1@0@0123456789abcdef.data.tmp.42
+
+The same key is never opened under its final path during transfer.
+The temporary file is the NIXL write target.
+
+
+When the file is created
+------------------------
+
+NixlFileStorage::store() does not call Python os.open().
+
+Sequence:
+
+1. NixlFileStorage::store() creates the parent directories.
+2. It builds metaInfo:
+
+     rw,create,sync:<temporary_path>
+
+   with "direct" added when O_DIRECT is selected:
+
+     rw,create,sync,direct:<temporary_path>
+
+3. execute_transfer() creates a FILE_SEG registration.
+4. RegisteredMemory::RegisteredMemory() calls nixlAgent::registerMem().
+5. nixlPosixEngine::registerMem() constructs nixlPosixFileMD.
+6. nixlPosixFileMD contains nixl::FileFd.
+7. nixl::FileFd::FileFd() parses metaInfo and calls:
+
+     ::open(path, flags, mode)
+
+8. The open call creates the temporary file because the mode includes
+   O_CREAT.
+9. The NIXL write transfer writes to this open fd.
+10. After the write completes, ::link(temp, final) publishes the final
+    name.
+11. The temporary name is removed.
+
+For POSIX path mode, open flags are approximately:
+
+  O_RDWR
+  | O_CREAT
+  | O_SYNC
+  | O_DIRECT if use_direct_io is valid for the address and length
+
+File creation mode is 0644.
+
+
+Linux syscalls and C/C++ operations
+-----------------------------------
+
+Constructor and store setup:
+
+  std::filesystem::create_directories(base_path)
+  -> mkdir/mkdirat for missing directories
+
+  ::statvfs(base_path)
+  -> statvfs(2)
+
+  std::filesystem::create_directories(final_path.parent_path())
+  -> mkdir/mkdirat for missing shard directories
+
+At FILE_SEG POSIX registration:
+
+  nixl::FileFd::FileFd()
+  -> ::open(temporary_path, O_RDWR|O_CREAT|O_SYNC[|O_DIRECT], 0644)
+  -> open(2) / openat(2)
+
+This is the actual step that creates the temporary file.
+
+For POSIX io_uring mode:
+
+  io_queue_->post()
+  -> io_uring_submit(&uring)
+  -> io_uring_enter(2) through liburing
+  -> submitted io_uring write SQE
+  -> kernel performs the file write
+
+The POSIX backend prepares the write with:
+
+  io_uring_prep_write(sqe, fd, buffer, remaining, offset)
+
+For Linux AIO mode (default if compiled before io_uring):
+
+  io_submit(io_ctx_, ...)
+  -> io_submit(2)
+  -> kernel performs asynchronous file write
+
+If use_aio or use_uring is explicitly selected, that queue mode is used.
+The POSIX backend's default is Linux AIO if HAVE_LINUXAIO is available,
+otherwise io_uring if HAVE_LIBURING is available.
+
+During completion polling:
+
+  agent_.getXferStatus()
+  -> io_queue_->poll()
+  -> io_uring_peek_cqe / completion queue processing
+     or Linux AIO completion polling
+
+No blocking wait or separate NIXL transfer thread is introduced by
+std::this_thread::yield(); it only yields this worker thread.
+
+After NIXL_WRITE returns success:
+
+  ::link(temporary_path, final_path)
+  -> link(2) or linkat(2)
+
+  ::unlink/ std::filesystem::remove(temporary_path)
+  -> unlink(2) / unlinkat(2)
+
+  nixlPosixFileMD is deregistered after execute_transfer()
+  -> nixl::FileFd::~FileFd()
+  -> ::close(fd)
+  -> close(2)
+
+Publication behavior:
+
+  - link(temp, final) publishes the final file atomically.
+  - The temporary name is removed after successful linking.
+  - If final already exists, the code performs ::stat(final) and verifies
+    that its size matches the completed buffer.
+  - The temporary file is removed by TemporaryPath on error or cleanup.
+  - It is not moved with rename(2); a hard link plus unlink is used.
+
+
+Important source locations
+--------------------------
+
+LMCache store entry:
+  lmcache/v1/distributed/l2_adapters/native_connector_l2_adapter.py
+  submit_store_task()
+
+C++ batch submission:
+  csrc/storage_backends/connector_base.h
+  submit_batch_set()
+
+C++ worker dispatch:
+  csrc/storage_backends/nixl/connector.cpp
+  NixlConnector::do_batch_set()
+
+FILE_SEG implementation:
+  csrc/storage_backends/nixl/storage.cpp
+  NixlFileStorage::store()
+  TransferRequest::execute()
+
+NIXL POSIX implementation:
+  nixl/src/plugins/posix/posix_backend.cpp
+  nixlPosixEngine::registerMem()
+  nixlPosixBackendReqH::postXfer()
+
+Path mode open implementation:
+  nixl/src/utils/file/file_path_mode.cpp
+  nixl::FileFd::FileFd()
+
+EOF
